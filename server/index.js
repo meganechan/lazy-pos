@@ -23,6 +23,7 @@ import {
   businessClock, morningPostDue, autoCheckoutDue, parseCommand, pickLocation,
   morningPostMessage, chooseLocationMessage, summaryText, validHhmm,
 } from './line-attendance.js';
+import { newTicketText } from './line-notify.js';
 import {
   hashPin,
   verifyPin,
@@ -1639,6 +1640,8 @@ app.post('/api/tickets', async (req, res) => {
      VALUES ($1,$2,$3,$4,$5,'open',$6) RETURNING *`,
     [req.user.storeId, member_id || null, staff_name || 'Front desk',
      assigned_user_id || null, req.user.id, locationId])).rows[0];
+  // Never blocks or fails the bill: LINE problems only log.
+  notifyNewTicket(req.user.storeId, t).catch((e) => console.error('[line notify]', e.message));
   res.json(await ticketDetail(t.id, req.user.storeId));
 });
 
@@ -2681,6 +2684,30 @@ async function lineCheckOut(storeId, userId) {
       RETURNING day`, [storeId, userId])).rows[0] || null;
 }
 
+// ---- §LINE-5 notifications ----
+async function notifyOptions(storeId) {
+  const r = (await q('SELECT features, notify FROM store_settings WHERE store_id=$1', [storeId])).rows[0] || {};
+  return { on: !!r.features?.line_notify, new_ticket: !!r.notify?.new_ticket };
+}
+
+// Opt-in (notify.new_ticket): every bill costs a push × group members.
+async function notifyNewTicket(storeId, ticket) {
+  const opts = await notifyOptions(storeId);
+  if (!opts.on || !opts.new_ticket || !staffBot) return;
+  const d = (await q(
+    `SELECT m.name AS member_name, u.name AS staff_name, l.name AS branch_name,
+            (SELECT count(*) FROM location WHERE store_id=$2 AND active) AS branches
+       FROM ticket t
+       LEFT JOIN member m ON m.id = t.member_id AND m.store_id = t.store_id
+       LEFT JOIN app_user u ON u.id = t.assigned_user_id AND u.store_id = t.store_id
+       LEFT JOIN location l ON l.id = t.location_id
+      WHERE t.id=$1 AND t.store_id=$2`, [ticket.id, storeId])).rows[0];
+  await staffPush(storeId, ticket.location_id, [{ type: 'text', text: newTicketText({
+    id: ticket.id, member_name: d.member_name, staff_name: d.staff_name,
+    branch_name: Number(d.branches) > 1 ? d.branch_name : null,
+  }) }], `ticket:${ticket.id}:new`);
+}
+
 const textMsg = (msg) => (typeof msg === 'string' ? { type: 'text', text: msg } : msg);
 
 async function handleStaffEvent(ev) {
@@ -2964,6 +2991,7 @@ app.get('/api/platform', requireOwner, async (req, res) => {
     store, feature_keys: FEATURE_KEYS,
     features: Object.fromEntries(FEATURE_KEYS.map((k) => [k, !!features[k]])),
     locations, staff, encryption_ready: !!box,
+    notify: { new_ticket: (await notifyOptions(storeId)).new_ticket },
     staff_bot: { configured: !!staffBot, groups, quota },
     customer_line: {
       channel_id: line.channel_id || null,
@@ -2981,6 +3009,16 @@ app.put('/api/platform/features', requireOwner, async (req, res) => {
      ON CONFLICT (store_id) DO UPDATE SET features=$2, updated_at=now()`, [req.user.storeId, features]);
   await audit(req.user.id, req.user.storeId, 'features_update', 'store_settings', req.user.storeId, features);
   res.json({ features });
+});
+
+app.put('/api/platform/notify', requireOwner, async (req, res) => {
+  const b = req.body || {};
+  const notify = { new_ticket: !!b.new_ticket };
+  await q(
+    `INSERT INTO store_settings (store_id, notify) VALUES ($1,$2)
+     ON CONFLICT (store_id) DO UPDATE SET notify=$2, updated_at=now()`, [req.user.storeId, notify]);
+  await audit(req.user.id, req.user.storeId, 'notify_update', 'store_settings', req.user.storeId, notify);
+  res.json({ notify });
 });
 
 // Bind code for the owo staff bot: kind 'group' (+ optional location_id) or

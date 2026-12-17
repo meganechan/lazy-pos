@@ -356,3 +356,7 @@ CREATE TABLE IF NOT EXISTS line_push_usage_store (
   recipients INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (store_id, month)
 );
+
+-- §LINE-5 New-bill notice to the staff group, opt-in per store under the
+-- line_notify feature: {"new_ticket": false}.
+ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS notify JSONB NOT NULL DEFAULT '{}';
