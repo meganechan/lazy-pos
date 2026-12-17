@@ -111,8 +111,14 @@ export function CrmSettings({ flash }) {
               <input type="number" min="5" max="1440" aria-label={`หมดอายุ (นาที) ${l.name}`} style={{ width: 90 }} value={l.approval_minutes}
                 onChange={(e) => setLoc(l.location_id, { approval_minutes: Number(e.target.value) })} /> <span className="meta">นาที</span>
             </>}
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, fontWeight: 500 }}>
+              <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={l.mode === 'approval' || l.notify_staff}
+                disabled={l.mode === 'approval'} onChange={(e) => setLoc(l.location_id, { notify_staff: e.target.checked })} />
+              แจ้งกลุ่มช่างเมื่อจอง/ยกเลิก
+            </label>
           </div>
         ))}
+        <div className="meta">แจ้งกลุ่มช่างนับโควต้าบอท owo (ใช้ร่วมทุกร้าน 300/เดือน) ตามจำนวนคนในกลุ่ม ต่อ 1 ข้อความ</div>
         <div style={{ ...row, ...sep }}>
           <label htmlFor="bpp" style={{ margin: 0 }}>ทุกกี่บาทได้ 1 แต้ม</label>
           <input id="bpp" type="number" min="1" style={{ width: 110 }} value={s.baht_per_point} onChange={(e) => setS({ ...s, baht_per_point: e.target.value })} />

@@ -29,7 +29,8 @@ async function bahtPerPoint(storeId) {
 }
 async function bookableLocations(storeId) {
   return (await q(
-    `SELECT l.*, COALESCE(lb.mode,'direct') AS mode, COALESCE(lb.approval_minutes,30) AS approval_minutes
+    `SELECT l.*, COALESCE(lb.mode,'direct') AS mode, COALESCE(lb.approval_minutes,30) AS approval_minutes,
+            COALESCE(lb.notify_staff,true) AS notify_staff
        FROM location l LEFT JOIN location_booking lb ON lb.location_id = l.id
       WHERE l.store_id=$1 AND l.active ORDER BY l.is_default DESC, l.id`, [storeId])).rows;
 }
@@ -107,7 +108,7 @@ async function book(storeId, memberId, s, source = 'line') {
        approval ? 'pending' : 'confirmed', source, loc.approval_minutes])).rows[0];
     await tx('COMMIT');
     await d.audit(null, storeId, 'appointment_create', 'appointment', row.id, { via: source, member_id: memberId, status: approval ? 'pending' : 'confirmed' });
-    return { ok: true, appt: await apptView(storeId, row.id), approval, minutes: loc.approval_minutes };
+    return { ok: true, appt: await apptView(storeId, row.id), approval, minutes: loc.approval_minutes, notify: loc.notify_staff };
   } catch (e) {
     await tx('ROLLBACK').catch(() => {});
     throw e;
@@ -273,6 +274,14 @@ async function registerMember(ctx, cust, st, granted) {
   return memberId;
 }
 
+// Post to the branch's staff group (owo bot). Each push counts once per group
+// member against the shared owo quota; a failure never undoes the booking.
+async function notifyStaff(ctx, locationId, message, key) {
+  if (!ctx.staffPush) return;
+  try { await ctx.staffPush(ctx.storeId, locationId, [message], key); }
+  catch (e) { console.error('[crm staffPush]', ctx.storeId, key, e.message); }
+}
+
 // Customer 1:1 event (signature already verified by the webhook route).
 // ctx = { storeId, reply(msg), staffPush?(storeId, locationId, messages, key) }
 export async function handleCustomerEvent(ctx, ev) {
@@ -365,12 +374,10 @@ export async function handleCustomerEvent(ctx, ev) {
       if (!r.ok) { delete st.data.time; return askTime(ctx, st); } // slot just taken → fresh choices
       await setState(ctx.storeId, ctx.userId, {});
       if (r.approval) {
-        if (ctx.staffPush) {
-          try { await ctx.staffPush(ctx.storeId, r.appt.location_id, [requestMessage(r.appt)], `appt:${r.appt.id}:request`); }
-          catch (e) { console.error('[crm staffPush]', ctx.storeId, e.message); }
-        }
+        await notifyStaff(ctx, r.appt.location_id, requestMessage(r.appt), `appt:${r.appt.id}:request`);
         return ctx.reply(quick(`ส่งคำขอแล้ว ⏳ ร้านจะยืนยันภายใน ${r.minutes} นาที\n${apptLine(r.appt)}`, MENU));
       }
+      if (r.notify) await notifyStaff(ctx, r.appt.location_id, { type: 'text', text: `📅 นัดใหม่ (ยืนยันแล้ว)\n${apptLine(r.appt)}\nลูกค้า ${r.appt.customer_name}` }, `appt:${r.appt.id}:booked`);
       return ctx.reply(quick(`จองแล้ว ✅\n${apptLine(r.appt)}`, MENU));
     }
     case 'stop':
@@ -381,9 +388,16 @@ export async function handleCustomerEvent(ctx, ev) {
       const row = (await q(
         `UPDATE appointment SET status='cancelled', decided_at=now()
           WHERE id=$1 AND store_id=$2 AND member_id=$3 AND status IN ('pending','confirmed')
-            AND starts_at > now() + make_interval(mins => $4::int) RETURNING id`,
+            AND starts_at > now() + make_interval(mins => $4::int) RETURNING id, location_id`,
         [Number(p.get('id')), ctx.storeId, memberId, CANCEL_BEFORE_MIN])).rows[0];
-      if (row) await d.audit(null, ctx.storeId, 'appointment_cancelled', 'appointment', row.id, { via: 'line_customer' });
+      if (row) {
+        await d.audit(null, ctx.storeId, 'appointment_cancelled', 'appointment', row.id, { via: 'line_customer' });
+        const loc = (await bookableLocations(ctx.storeId)).find((l) => l.id === row.location_id);
+        if (loc?.notify_staff) {
+          const a = await apptView(ctx.storeId, row.id);
+          await notifyStaff(ctx, row.location_id, { type: 'text', text: `❌ ลูกค้ายกเลิกนัด\n${apptLine(a)}\nลูกค้า ${a.customer_name}` }, `appt:${row.id}:cancelled`);
+        }
+      }
       return ctx.reply(quick(row ? `ยกเลิกนัด #${row.id} แล้ว` : `ยกเลิกไม่ได้ (ต้องก่อนนัด ${CANCEL_BEFORE_MIN / 60} ชม.) โทรหาร้านได้`, MENU));
     }
     case 'points': return showPoints(ctx, memberId);
@@ -485,7 +499,7 @@ router.post('/appointments/:id/cancel', async (req, res) => {
 router.get('/booking/settings', owner, async (req, res) => {
   res.json({
     baht_per_point: await bahtPerPoint(req.user.storeId),
-    locations: (await bookableLocations(req.user.storeId)).map((l) => ({ location_id: l.id, name: l.name, mode: l.mode, approval_minutes: l.approval_minutes })),
+    locations: (await bookableLocations(req.user.storeId)).map((l) => ({ location_id: l.id, name: l.name, mode: l.mode, approval_minutes: l.approval_minutes, notify_staff: l.notify_staff })),
   });
 });
 
@@ -504,8 +518,9 @@ router.put('/booking/settings', owner, async (req, res) => {
       return res.status(400).json({ error: 'bad location mode' });
     const own = (await q('SELECT id FROM location WHERE id=$1 AND store_id=$2', [Number(l.location_id), storeId])).rows[0];
     if (!own) return res.status(404).json({ error: 'location not found' });
-    await q(`INSERT INTO location_booking (location_id, store_id, mode, approval_minutes) VALUES ($1,$2,$3,$4)
-             ON CONFLICT (location_id) DO UPDATE SET mode=$3, approval_minutes=$4`, [own.id, storeId, l.mode, mins]);
+    const notify = l.notify_staff === undefined ? true : !!l.notify_staff;
+    await q(`INSERT INTO location_booking (location_id, store_id, mode, approval_minutes, notify_staff) VALUES ($1,$2,$3,$4,$5)
+             ON CONFLICT (location_id) DO UPDATE SET mode=$3, approval_minutes=$4, notify_staff=$5`, [own.id, storeId, l.mode, mins, notify]);
   }
   await d.audit(req.user.id, storeId, 'booking_settings_update', 'store_crm', storeId, b);
   res.json({ ok: true });

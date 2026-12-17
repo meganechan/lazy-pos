@@ -49,6 +49,8 @@ assert.equal((await put('/api/booking/settings', { baht_per_point: 50, locations
 await request('/api/users', { name: 'ช่างบี', role: 'staff', pin: '4321' });
 // Staff group of the approval branch on the owo bot (bound by the lazy-pos-line flow in real use).
 await db.query('INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,1,$2)', ['Cstaff2', second.id]);
+await db.query("INSERT INTO line_staff_group (group_id, store_id) VALUES ('Cstaff1',1)"); // store-wide → main branch
+const groupPush = (g, re) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === g && re.test(c.body.messages[0].text || ''));
 const staff = (await db.query("SELECT id, name FROM app_user WHERE role='staff' ORDER BY id")).rows;
 assert.ok(staff.length >= 2);
 const svc = (await db.query("SELECT id, duration_min FROM service WHERE store_id=1 AND active AND NOT COALESCE(is_addon,false) ORDER BY id LIMIT 1")).rows[0];
@@ -131,6 +133,11 @@ try {
     const a = (await db.query("SELECT status, staff_user_id FROM appointment WHERE location_id=$1", [mainLoc.id])).rows;
     assert.deepEqual(a, [{ status: 'confirmed', staff_user_id: staff[0].id }]);
     assert.equal(pushesTo(user(1)).length, 0); // reply only, no push
+    // Direct booking notice to the staff group (default on, Tony 2026-12-18).
+    const notice = groupPush('Cstaff1', /นัดใหม่/);
+    assert.equal(notice.length, 1);
+    assert.equal(notice[0].auth, 'Bearer owo-staff-token');
+    assert.match(notice[0].body.messages[0].text, /แอน/);
     await register(user(2), 'บี');
     await say(postback(user(2), `a=loc&id=${mainLoc.id}`));
     await say(postback(user(2), `a=svc&id=${svc.id}`));
@@ -196,6 +203,7 @@ try {
     assert.ok(id);
     assert.match((await say(postback(user(1), `a=cancel&id=${id}`))).text, /ยกเลิกนัด/);
     assert.equal((await db.query('SELECT status FROM appointment WHERE id=$1', [id])).rows[0].status, 'cancelled');
+    assert.equal(groupPush('Cstaff1', new RegExp(`ยกเลิกนัด\n#${id} `)).length, 1);
     // Someone else's appointment id cannot be cancelled.
     const other = (await db.query("SELECT id FROM appointment WHERE status='confirmed' LIMIT 1")).rows[0].id;
     assert.match((await say(postback(user(1), `a=cancel&id=${other}`))).text, /ยกเลิกไม่ได้/);
@@ -249,6 +257,15 @@ try {
     assert.equal(replies.slice(-2).filter((t) => /แจ้งลูกค้าแล้ว/.test(t)).length, 1, replies.join(' | '));
     assert.equal(replies.slice(-2).filter((t) => /ตอบไปแล้ว/.test(t)).length, 1);
     assert.equal(pushesTo(user(3)).filter((c) => /ยืนยันนัดแล้ว|ไม่สะดวก/.test(c.body.messages[0].text)).length, 1);
+  });
+
+  test('per-branch toggle off: direct booking posts nothing to the group', async () => {
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', notify_staff: false }] })).status, 200);
+    assert.equal((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === mainLoc.id).notify_staff, false);
+    const before = groupPush('Cstaff1', /นัดใหม่/).length;
+    await toConfirm(user(5), mainLoc.id, 0, '18:00');
+    assert.match((await say(postback(user(5), 'a=confirm'))).text, /จองแล้ว/);
+    assert.equal(groupPush('Cstaff1', /นัดใหม่/).length, before);
   });
 
   test('staff cannot change booking settings or push promos; feature off = bot silent', async () => {

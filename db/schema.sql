@@ -365,6 +365,11 @@ CREATE TABLE IF NOT EXISTS location_booking (
   approval_minutes INTEGER NOT NULL DEFAULT 30 CHECK (approval_minutes BETWEEN 5 AND 1440)
 );
 
+-- Notify the branch's staff group of direct bookings and customer cancels
+-- (approval requests always post). Default on (Tony 2026-12-18). Each group
+-- push counts once per group member against the shared owo 300/month quota.
+ALTER TABLE location_booking ADD COLUMN IF NOT EXISTS notify_staff BOOLEAN NOT NULL DEFAULT TRUE;
+
 CREATE TABLE IF NOT EXISTS store_crm (
   store_id       INTEGER PRIMARY KEY REFERENCES store(id),
   baht_per_point INTEGER NOT NULL DEFAULT 100 CHECK (baht_per_point > 0),
