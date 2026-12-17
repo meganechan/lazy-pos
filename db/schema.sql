@@ -234,3 +234,76 @@ ALTER TABLE service_image ADD COLUMN IF NOT EXISTS is_menu BOOLEAN DEFAULT false
 -- POST /api/tickets/:id/items. Idempotent ADD COLUMN so deployed DBs migrate.
 -- The bootstrap runner in index.js ALSO runs this ALTER.
 ALTER TABLE service ADD COLUMN IF NOT EXISTS is_addon BOOLEAN DEFAULT false;
+
+-- §LINE-1 Platform features per store: locations (branches), feature toggles,
+-- per-store LINE channel, staff ↔ LINE link, LINE attendance. All idempotent —
+-- bootstrap() runs this file every startup, including against existing prod data.
+--
+-- Hierarchy: store (tenant: members/points/CRM shared) → location (branch:
+-- hours, closed days, tickets, queue, attendance). A future brand/org layer goes
+-- ABOVE store (org table + store.org_id); nothing here keys on anything but
+-- store_id / location_id, so it can be added without reshaping these tables.
+CREATE TABLE IF NOT EXISTS location (
+  id           SERIAL PRIMARY KEY,
+  store_id     INTEGER NOT NULL REFERENCES store(id),
+  name         TEXT NOT NULL,
+  -- weekday (0=Sun..6=Sat, Asia/Bangkok) → {"open":"HH:MM","close":"HH:MM"|null};
+  -- a missing weekday = closed that day.
+  hours        JSONB NOT NULL DEFAULT '{}',
+  closed_dates JSONB NOT NULL DEFAULT '[]',   -- ["YYYY-MM-DD", ...] one-off closures
+  is_default   BOOLEAN NOT NULL DEFAULT FALSE,
+  active       BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS location_one_default ON location(store_id) WHERE is_default;
+-- Every store has exactly one default location (existing data lands there).
+INSERT INTO location (store_id, name, is_default)
+  SELECT s.id, 'สาขาหลัก', TRUE FROM store s
+   WHERE NOT EXISTS (SELECT 1 FROM location l WHERE l.store_id = s.id AND l.is_default);
+ALTER TABLE ticket     ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
+UPDATE ticket t SET location_id = l.id FROM location l
+ WHERE t.location_id IS NULL AND l.store_id = t.store_id AND l.is_default;
+UPDATE attendance a SET location_id = l.id FROM location l
+ WHERE a.location_id IS NULL AND l.store_id = a.store_id AND l.is_default;
+
+-- Feature toggles per store: {"line_attendance":true,"appointments":false,...}.
+ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS features JSONB NOT NULL DEFAULT '{}';
+
+-- Per-store LINE Messaging API channel. Secret + token are AES-256-GCM
+-- ciphertext (server/secret-box.js, key from SETTINGS_ENC_KEY) and are never
+-- returned by the API or written to audit_log.
+CREATE TABLE IF NOT EXISTS store_line (
+  store_id           INTEGER PRIMARY KEY REFERENCES store(id),
+  channel_id         TEXT,
+  channel_secret_enc TEXT,
+  access_token_enc   TEXT,
+  liff_id            TEXT,
+  staff_group_id     TEXT,
+  group_bind_code    TEXT,          -- one-time code typed in the staff group to bind it
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Staff ↔ LINE user. LINE user IDs are per provider, so they are unique per store.
+ALTER TABLE app_user ADD COLUMN IF NOT EXISTS line_user_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS app_user_line_uniq
+  ON app_user(store_id, line_user_id) WHERE line_user_id IS NOT NULL;
+
+-- LINE users seen in the staff group who are not linked to a staff yet; the
+-- owner settings page maps them (nobody can type a U... id by hand).
+CREATE TABLE IF NOT EXISTS line_pending_user (
+  store_id     INTEGER NOT NULL REFERENCES store(id),
+  line_user_id TEXT NOT NULL,
+  display_name TEXT,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, line_user_id)
+);
+
+-- One morning attendance post per store per business day (claimed before the
+-- push so a restart or a second tick never posts twice).
+CREATE TABLE IF NOT EXISTS line_daily_post (
+  store_id  INTEGER NOT NULL REFERENCES store(id),
+  day       DATE NOT NULL,
+  posted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, day)
+);
