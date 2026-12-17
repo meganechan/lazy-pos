@@ -273,11 +273,9 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$ LANGUAGE plpgsql;
-DROP TRIGGER IF EXISTS ticket_default_location ON ticket;
-CREATE TRIGGER ticket_default_location BEFORE INSERT ON ticket
+CREATE OR REPLACE TRIGGER ticket_default_location BEFORE INSERT ON ticket
   FOR EACH ROW EXECUTE FUNCTION fill_default_location();
-DROP TRIGGER IF EXISTS attendance_default_location ON attendance;
-CREATE TRIGGER attendance_default_location BEFORE INSERT ON attendance
+CREATE OR REPLACE TRIGGER attendance_default_location BEFORE INSERT ON attendance
   FOR EACH ROW EXECUTE FUNCTION fill_default_location();
 UPDATE ticket t SET location_id = l.id FROM location l
  WHERE t.location_id IS NULL AND l.store_id = t.store_id AND l.is_default;

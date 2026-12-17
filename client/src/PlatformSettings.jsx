@@ -9,7 +9,7 @@ const FEATURE_LABELS = {
   appointments: 'นัดหมาย / ตารางช่าง',
   line_booking: 'ลูกค้าจองผ่าน LINE + CRM',
   ai_call: 'AI รับสายจองคิว',
-  line_notify: 'แจ้งเตือน LINE + สรุปยอดสิ้นวัน',
+  line_notify: 'แจ้งเตือนในกลุ่มช่าง (LINE)',
 }
 const row = { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }
 // same pattern as the add-on checkboxes in App.jsx (global input/label are block, 100% wide)
