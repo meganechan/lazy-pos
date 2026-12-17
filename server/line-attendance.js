@@ -60,7 +60,8 @@ export function pickLocation(place, locations, clock) {
   if (place) return { loc: active.find((l) => l.name === place) || null, ask: false };
   const openToday = active.filter((l) => hoursToday(l, clock));
   const pool = openToday.length ? openToday : active;
-  return pool.length === 1 ? { loc: pool[0], ask: false } : { loc: null, ask: true, choices: pool };
+  if (pool.length === 1) return { loc: pool[0], ask: false };
+  return pool.length ? { loc: null, ask: true, choices: pool } : { loc: null, ask: false }; // none active: never an empty quick reply
 }
 
 const label20 = (s) => (s.length > 20 ? s.slice(0, 19) + '…' : s);

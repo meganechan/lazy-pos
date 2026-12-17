@@ -10,7 +10,7 @@ import { businessClock } from '../line-attendance.js';
 
 const STAFF_SECRET = 'staff-bot-secret';
 const SHOP_SECRET = 'shop-oa-secret-do-not-leak';
-const G1 = 'C' + 'a'.repeat(32), G2 = 'C' + 'b'.repeat(32);
+const G1 = 'C' + 'a'.repeat(32), G2 = 'C' + 'b'.repeat(32), G3 = 'C' + 'c'.repeat(32);
 const U1 = 'U' + '1'.repeat(32), U2 = 'U' + '2'.repeat(32);
 
 // ---- fake LINE API ----
@@ -40,7 +40,7 @@ async function webhook(path, events, secret = STAFF_SECRET) {
 }
 let seq = 0;
 const text = (t, { group = G1, user = U1 } = {}) => ({
-  type: 'message', replyToken: 'rt' + (++seq), timestamp: Date.now(), mode: 'active',
+  type: 'message', webhookEventId: 'ev' + (seq + 1), replyToken: 'rt' + (++seq), timestamp: Date.now(), mode: 'active',
   source: group ? { type: 'group', groupId: group, ...(user ? { userId: user } : {}) } : { type: 'user', userId: user },
   message: { type: 'text', id: String(seq), text: t },
 });
@@ -158,18 +158,29 @@ test('morning post: once per group per day, buttons per open branch, quota count
   assert.equal(usage.recipients, 3); assert.equal(usage.pushes, 1); assert.equal(usage.limit, 300);
 });
 
-test('quota exhausted → push skipped and the day claim released for retry', async () => {
-  await h.db.query("UPDATE line_push_usage SET recipients = 300");
+test('quota exhausted → no push, claim kept (no minute-by-minute retries)', async () => {
+  await h.db.query("UPDATE line_push_usage SET recipients = 299"); // +3 members would exceed 300
   const code = (await h.request('/api/platform/line/bind-code', { kind: 'group', location_id: secondLoc.id })).body;
   assert.match(await say(code.command, { group: G2 }), /สาขารอง/);
-  await new Promise((r) => setTimeout(r, 800));
+  await new Promise((r) => setTimeout(r, 800)); // several ticks while the month is full
   assert.equal(pushes().filter((c) => c.body.to === G2).length, 0);
-  // the claim is taken then released inside each tick; it must not stick
-  assert.ok(await until(async () => (await h.db.query('SELECT count(*)::int n FROM line_daily_post WHERE group_id=$1', [G2])).rows[0].n === 0));
+  assert.equal((await h.db.query('SELECT count(*)::int n FROM line_daily_post WHERE group_id=$1', [G2])).rows[0].n, 1);
   await h.db.query("UPDATE line_push_usage SET recipients = 3");
-  assert.ok(await until(() => pushes().some((c) => c.body.to === G2)), 'retried after quota freed');
-  const g2 = pushes().find((c) => c.body.to === G2);
-  assert.deepEqual(g2.body.messages[0].template.actions.map((a) => a.text), ['เข้างาน', 'ออกงาน']); // branch group: only its branch
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(pushes().filter((c) => c.body.to === G2).length, 0); // claim kept → no retry today
+  assert.equal((await h.request('/api/platform')).body.staff_bot.quota.recipients, 3); // nothing counted for the refusal
+});
+
+test('per-store cap refuses before the shared quota does', async () => {
+  await h.db.query("UPDATE line_push_usage_store SET recipients = 149 WHERE store_id=1");
+  const code = (await h.request('/api/platform/line/bind-code', { kind: 'group' })).body;
+  assert.match(await say(code.command, { group: G3 }), /ผูกกลุ่มนี้/);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal((await h.db.query('SELECT count(*)::int n FROM line_daily_post WHERE group_id=$1', [G3])).rows[0].n, 1);
+  assert.equal(pushes().filter((c) => c.body.to === G3).length, 0);
+  const quota = (await h.request('/api/platform')).body.staff_bot.quota;
+  assert.equal(quota.store_recipients, 149); assert.equal(quota.store_limit, 150);
+  await h.request(`/api/platform/line/groups/${G3}`, undefined, 'DELETE');
 });
 
 test('branch-bound group checks into its branch without asking', async () => {
@@ -177,12 +188,45 @@ test('branch-bound group checks into its branch without asking', async () => {
   assert.equal((await h.db.query('SELECT location_id FROM attendance WHERE user_id=$1 AND day=CURRENT_DATE', [staffId])).rows[0].location_id, secondLoc.id);
 });
 
-test('auto check-out closes yesterday rows only', async () => {
+test('auto check-out closes yesterday rows only, never older ones', async () => {
   const other = (await h.db.query("SELECT id FROM app_user WHERE name='สอง'")).rows[0].id;
   await h.db.query("INSERT INTO attendance (store_id,user_id,day,check_in_at,location_id) VALUES (1,$1,CURRENT_DATE-1, now()-interval '20 hours',$2)", [other, mainLoc.id]);
+  await h.db.query("INSERT INTO attendance (store_id,user_id,day,check_in_at,location_id) VALUES (1,$1,CURRENT_DATE-3, now()-interval '3 days',$2)", [other, mainLoc.id]);
   assert.ok(await until(async () => (await h.db.query('SELECT check_out_at FROM attendance WHERE user_id=$1 AND day=CURRENT_DATE-1', [other])).rows[0].check_out_at));
+  assert.equal((await h.db.query('SELECT check_out_at FROM attendance WHERE user_id=$1 AND day=CURRENT_DATE-3', [other])).rows[0].check_out_at, null);
   const today = (await h.db.query('SELECT check_out_at FROM attendance WHERE user_id=$1 AND day=CURRENT_DATE', [staffId])).rows[0];
   assert.equal(today.check_out_at, null);
+});
+
+test('redelivered event is handled once: a late เข้างาน cannot reopen a closed row', async () => {
+  const checkIn = text('เข้างาน', { group: G2 });
+  assert.equal(await webhook('/line/staff/webhook', [checkIn]), 200);
+  assert.match(await say('ออกงาน', { group: G2 }), /ออกงานแล้ว/);
+  const n = replies().length;
+  assert.equal(await webhook('/line/staff/webhook', [{ ...checkIn, deliveryContext: { isRedelivery: true } }]), 200);
+  assert.equal(replies().length, n);
+  assert.ok((await h.db.query('SELECT check_out_at FROM attendance WHERE user_id=$1 AND day=CURRENT_DATE', [staffId])).rows[0].check_out_at);
+});
+
+test('a group bound to one store cannot be taken by another store', async () => {
+  const other = (await h.db.query("INSERT INTO store(name, code) VALUES ('thief','THIEF1') RETURNING id")).rows[0].id;
+  await h.db.query("INSERT INTO line_bind_code (code, store_id, kind, expires_at) VALUES ('THIEFAAA', $1, 'group', now() + interval '10 minutes')", [other]);
+  assert.match(await say('ผูกกลุ่ม THIEFAAA'), /ผูกกับร้านอื่น/);
+  assert.equal((await h.db.query('SELECT store_id FROM line_staff_group WHERE group_id=$1', [G1])).rows[0].store_id, 1);
+  assert.equal((await h.db.query("SELECT used_at FROM line_bind_code WHERE code='THIEFAAA'")).rows[0].used_at, null);
+});
+
+test('iPad check-out without check-in lands in the default branch', async () => {
+  const fresh = (await h.db.query("INSERT INTO app_user (store_id,name,role,pin_hash) SELECT 1,'สาม','staff',pin_hash FROM app_user WHERE id=$1 RETURNING id", [staffId])).rows[0].id;
+  assert.equal((await h.request('/api/attendance/check-out', { user_id: fresh })).status, 200);
+  assert.equal((await h.db.query('SELECT location_id FROM attendance WHERE user_id=$1', [fresh])).rows[0].location_id, mainLoc.id);
+});
+
+test('deactivating a branch unbinds its group; the group then goes quiet', async () => {
+  assert.equal((await h.request(`/api/locations/${secondLoc.id}`, { active: false }, 'PUT')).status, 200);
+  assert.equal((await h.db.query('SELECT count(*)::int n FROM line_staff_group WHERE group_id=$1', [G2])).rows[0].n, 0);
+  assert.equal(await say('เข้างาน', { group: G2 }), null);
+  assert.equal((await h.request(`/api/locations/${secondLoc.id}`, { active: true }, 'PUT')).status, 200);
 });
 
 test('customer OA secrets: sealed, never returned or audited; customer webhook verifies the shop secret', async () => {

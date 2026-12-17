@@ -57,6 +57,7 @@ test('pick location: named, single open, ask when ambiguous', () => {
   const sat = pickLocation('', locs, at('2026-12-19T05:00:00Z'));
   assert.equal(sat.ask, true);
   assert.equal(sat.choices.length, 2);
+  assert.deepEqual(pickLocation('', [{ ...main, active: false }], at('2026-12-17T05:00:00Z')), { loc: null, ask: false });
 });
 
 test('morning post: one button per open branch + check-out, single branch says plain เข้างาน', () => {

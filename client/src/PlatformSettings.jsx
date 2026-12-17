@@ -154,7 +154,10 @@ export default function PlatformSettings({ flash }) {
             </div>
           ))}
         </div>
-        <div className="meta" style={sep}>โควต้าข้อความบอท (ใช้ร่วมทุกร้าน) เดือน {quota.month}: <span className="tnum">{quota.recipients}/{quota.limit}</span></div>
+        <div className="meta" style={sep}>
+          โควต้าข้อความบอท เดือน {quota.month}: ร้านนี้ <span className="tnum">{quota.store_recipients}/{quota.store_limit}</span> · ทั้งระบบ <span className="tnum">{quota.recipients}/{quota.limit}</span>
+          <br />นับต่อคนในกลุ่ม (ส่ง 1 ครั้ง กลุ่ม 4 คน = 4) · ตอบกลับไม่กินโควต้า
+        </div>
       </div>
     </>
   )

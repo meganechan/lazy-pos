@@ -12,7 +12,8 @@ export async function startServer({ env = {} } = {}) {
   const name = 'e2e_' + randomUUID().replaceAll('-','');
   await admin.query(`CREATE DATABASE "${name}"`);
   const url = new URL(process.env.E2E_PG_URL); url.pathname = '/' + name;
-  const db = new pg.Pool({ connectionString: url.href });
+  // Same business timezone as the server pool, so CURRENT_DATE agrees at any hour.
+  const db = new pg.Pool({ connectionString: url.href, options: '-c timezone=Asia/Bangkok' });
   const socket = net.createServer().listen(0,'127.0.0.1'); await once(socket,'listening');
   const port = socket.address().port; await new Promise(r=>socket.close(r));
   const server = spawn(process.execPath,['index.js'], {

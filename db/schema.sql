@@ -263,6 +263,22 @@ INSERT INTO location (store_id, name, is_default)
   ON CONFLICT DO NOTHING;
 ALTER TABLE ticket     ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
+-- Any insert without a branch (iPad check-out with no check-in, old pods during
+-- a rolling deploy, raw SQL) lands in the store's default branch. Created
+-- before the backfill so no row slips between the two.
+CREATE OR REPLACE FUNCTION fill_default_location() RETURNS trigger AS $$
+BEGIN
+  IF NEW.location_id IS NULL THEN
+    SELECT id INTO NEW.location_id FROM location WHERE store_id = NEW.store_id AND is_default;
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS ticket_default_location ON ticket;
+CREATE TRIGGER ticket_default_location BEFORE INSERT ON ticket
+  FOR EACH ROW EXECUTE FUNCTION fill_default_location();
+DROP TRIGGER IF EXISTS attendance_default_location ON attendance;
+CREATE TRIGGER attendance_default_location BEFORE INSERT ON attendance
+  FOR EACH ROW EXECUTE FUNCTION fill_default_location();
 UPDATE ticket t SET location_id = l.id FROM location l
  WHERE t.location_id IS NULL AND l.store_id = t.store_id AND l.is_default;
 UPDATE attendance a SET location_id = l.id FROM location l
@@ -325,6 +341,22 @@ CREATE TABLE IF NOT EXISTS line_push_usage (
   month      TEXT PRIMARY KEY,                 -- 'YYYY-MM' business time
   recipients INTEGER NOT NULL DEFAULT 0,
   pushes     INTEGER NOT NULL DEFAULT 0
+);
+
+-- Staff bot webhook events already handled (LINE redelivers on timeouts), so a
+-- redelivered "เข้างาน" can never reopen a row closed since. Pruned after 2 days.
+CREATE TABLE IF NOT EXISTS line_event_seen (
+  event_id TEXT PRIMARY KEY,
+  seen_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Per-store share of the owo quota (LINE_STAFF_STORE_PUSH_CAP), so one shop
+-- cannot spend the whole month for everyone.
+CREATE TABLE IF NOT EXISTS line_push_usage_store (
+  store_id   INTEGER NOT NULL REFERENCES store(id),
+  month      TEXT NOT NULL,
+  recipients INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (store_id, month)
 );
 
 -- §CRM-1 Customer LINE booking + CRM on the store's own LINE OA (desk
