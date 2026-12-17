@@ -2522,6 +2522,10 @@ if (!staffBot) console.log('[line] staff bot not configured (LINE_STAFF_CHANNEL_
 const STAFF_PUSH_LIMIT = Number(process.env.LINE_STAFF_PUSH_LIMIT) || 300;
 const LINE_AUTO_CHECKOUT_AT = process.env.LINE_AUTO_CHECKOUT_AT || '02:00';
 const BIND_CODE_TTL_MIN = 15;
+// One store may use at most this many recipients/month of the shared OA.
+// ponytail: platform-wide env knob, not an owner setting (an owner could raise
+// their own cap and drain everyone); per-store override when a paid plan exists.
+const STAFF_STORE_PUSH_CAP = Number(process.env.LINE_STAFF_STORE_PUSH_CAP) || 150;
 
 async function ensureDefaultLocations(query) {
   await query(`INSERT INTO location (store_id, name, is_default)
@@ -2558,33 +2562,63 @@ async function onDutyToday(storeId) {
 }
 
 // ---- shared owo push quota ----
-async function staffPushUsage(month) {
+async function staffPushUsage(month, storeId) {
   const r = (await q('SELECT recipients, pushes FROM line_push_usage WHERE month=$1', [month])).rows[0];
-  return { month, recipients: r?.recipients || 0, pushes: r?.pushes || 0, limit: STAFF_PUSH_LIMIT };
+  const st = storeId ? (await q('SELECT recipients FROM line_push_usage_store WHERE store_id=$1 AND month=$2', [storeId, month])).rows[0] : null;
+  return { month, recipients: r?.recipients || 0, pushes: r?.pushes || 0, limit: STAFF_PUSH_LIMIT,
+    store_recipients: st?.recipients || 0, store_limit: STAFF_STORE_PUSH_CAP };
 }
+const quotaError = (msg) => Object.assign(new Error(msg), { quota: true });
 
-// Push to one staff group, counted against the shared monthly quota (per
-// recipient = group member count, as LINE bills it). Refuses once the month is
-// spent so one shop cannot silently fail everyone's posts; warns at 80%.
-// Prefer reply tokens everywhere else — replies are free.
-async function staffPushToGroup(groupId, messages, retryKeyName) {
+// Reserve n recipients against the shared month AND the store's own cap in one
+// transaction (row locks serialise concurrent pushes); null = would exceed.
+async function reservePush(storeId, month, n) {
+  const client = await pool.connect();
+  const query = (t, p) => client.query(t, p);
+  try {
+    await query('BEGIN');
+    await query('INSERT INTO line_push_usage (month) VALUES ($1) ON CONFLICT DO NOTHING', [month]);
+    await query('INSERT INTO line_push_usage_store (store_id, month) VALUES ($1,$2) ON CONFLICT DO NOTHING', [storeId, month]);
+    const all = (await query(
+      `UPDATE line_push_usage SET recipients = recipients + $2, pushes = pushes + 1
+        WHERE month=$1 AND recipients + $2 <= $3 RETURNING recipients`, [month, n, STAFF_PUSH_LIMIT])).rows[0];
+    const own = all && (await query(
+      `UPDATE line_push_usage_store SET recipients = recipients + $3
+        WHERE store_id=$1 AND month=$2 AND recipients + $3 <= $4 RETURNING recipients`,
+      [storeId, month, n, STAFF_STORE_PUSH_CAP])).rows[0];
+    if (!all || !own) { await query('ROLLBACK'); return { ok: false, which: all ? 'store' : 'platform' }; }
+    await query('COMMIT');
+    return { ok: true, recipients: all.recipients };
+  } catch (e) { await query('ROLLBACK'); throw e; } finally { client.release(); }
+}
+const refundPush = (storeId, month, n) => Promise.all([
+  q('UPDATE line_push_usage SET recipients = GREATEST(0, recipients - $2), pushes = GREATEST(0, pushes - 1) WHERE month=$1', [month, n]),
+  q('UPDATE line_push_usage_store SET recipients = GREATEST(0, recipients - $3) WHERE store_id=$1 AND month=$2', [storeId, month, n]),
+]);
+
+// Push to one staff group, counted per recipient (group member count, as LINE
+// bills it) against the shared monthly quota and the store's cap, reserved
+// BEFORE sending. Over either limit → refused (err.quota). Prefer reply tokens
+// everywhere else — replies are free.
+async function staffPushToGroup(groupId, messages, retryKeyName, pushOpts) {
   if (!staffBot) throw new Error('staff bot not configured');
+  const g = (await q('SELECT store_id FROM line_staff_group WHERE group_id=$1', [groupId])).rows[0];
+  if (!g) throw new Error('staff group not bound');
   const month = businessClock().day.slice(0, 7);
-  const before = await staffPushUsage(month);
-  if (before.recipients >= STAFF_PUSH_LIMIT) {
-    console.warn(`[line staff quota] ${month} exhausted (${before.recipients}/${STAFF_PUSH_LIMIT}); push skipped`);
-    throw new Error('staff push quota exhausted');
-  }
-  const { duplicate } = await staffBot.push(groupId, messages, retryKeyName ? retryKeyFor(retryKeyName) : undefined);
-  if (duplicate) return { duplicate };
   let n = 1;
   try { n = Number(await staffBot.groupMemberCount(groupId)) || 1; } catch {}
-  const after = (await q(
-    `INSERT INTO line_push_usage (month, recipients, pushes) VALUES ($1,$2,1)
-     ON CONFLICT (month) DO UPDATE SET recipients = line_push_usage.recipients + $2, pushes = line_push_usage.pushes + 1
-     RETURNING recipients`, [month, n])).rows[0].recipients;
-  if (after >= 0.8 * STAFF_PUSH_LIMIT && before.recipients < 0.8 * STAFF_PUSH_LIMIT)
-    console.warn(`[line staff quota] ${month} at ${after}/${STAFF_PUSH_LIMIT} recipients (80%+)`);
+  const r = await reservePush(g.store_id, month, n);
+  if (!r.ok) {
+    console.warn(`[line staff quota] ${month} ${r.which} limit reached (store ${g.store_id}, +${n}); push skipped`);
+    throw quotaError(`staff push quota exhausted (${r.which})`);
+  }
+  let duplicate;
+  try {
+    ({ duplicate } = await staffBot.push(groupId, messages, retryKeyName ? retryKeyFor(retryKeyName) : undefined, pushOpts));
+  } catch (e) { await refundPush(g.store_id, month, n); throw e; }
+  if (duplicate) { await refundPush(g.store_id, month, n); return { duplicate }; } // counted when first accepted
+  if (r.recipients >= 0.8 * STAFF_PUSH_LIMIT && r.recipients - n < 0.8 * STAFF_PUSH_LIMIT)
+    console.warn(`[line staff quota] ${month} at ${r.recipients}/${STAFF_PUSH_LIMIT} recipients (80%+)`);
   return { duplicate: false, recipients: n };
 }
 
@@ -2592,8 +2626,9 @@ async function staffPushToGroup(groupId, messages, retryKeyName) {
 // else the store-wide group. For other features (new booking, approvals).
 async function staffPush(storeId, locationId, messages, retryKeyName) {
   const g = (await q(
-    `SELECT group_id FROM line_staff_group WHERE store_id=$1 AND (location_id=$2 OR location_id IS NULL)
-      ORDER BY (location_id IS NULL), bound_at LIMIT 1`, [storeId, locationId ?? null])).rows[0];
+    `SELECT g.group_id FROM line_staff_group g LEFT JOIN location l ON l.id = g.location_id
+      WHERE g.store_id=$1 AND (g.location_id=$2 OR g.location_id IS NULL) AND (l.id IS NULL OR l.active)
+      ORDER BY (g.location_id IS NULL), g.bound_at LIMIT 1`, [storeId, locationId ?? null])).rows[0];
   if (!g) throw new Error('no staff group bound');
   return staffPushToGroup(g.group_id, messages, retryKeyName);
 }
@@ -2644,6 +2679,10 @@ async function lineCheckOut(storeId, userId) {
 const textMsg = (msg) => (typeof msg === 'string' ? { type: 'text', text: msg } : msg);
 
 async function handleStaffEvent(ev) {
+  // LINE redelivers after timeouts; handle each webhookEventId once.
+  if (ev.webhookEventId && !(await q(
+    'INSERT INTO line_event_seen (event_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING event_id',
+    [ev.webhookEventId])).rows[0]) return;
   const src = ev.source || {};
   const reply = async (msg) => { if (staffBot && ev.replyToken) await staffBot.reply(ev.replyToken, [textMsg(msg)]); };
 
@@ -2654,10 +2693,23 @@ async function handleStaffEvent(ev) {
 
   if (cmd?.kind === 'bind_group') {
     if (src.type !== 'group' || !src.groupId) return reply('พิมพ์รหัสผูกกลุ่มในกลุ่มช่างเท่านั้น');
-    const done = await consumeBindCode(cmd.code, 'group', (row, query) => query(
-      `INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,$2,$3)
-       ON CONFLICT (group_id) DO UPDATE SET store_id=$2, location_id=$3, bound_at=now()`,
-      [src.groupId, row.store_id, row.location_id]));
+    let done;
+    try {
+      done = await consumeBindCode(cmd.code, 'group', async (row, query) => {
+        // A group bound to another store stays there until that owner unbinds it
+        // (otherwise anyone in the group could sign up a shop and take it over).
+        const cur = (await query('SELECT store_id FROM line_staff_group WHERE group_id=$1 FOR UPDATE', [src.groupId])).rows[0];
+        if (cur && cur.store_id !== row.store_id)
+          throw Object.assign(new Error('group bound elsewhere'), { bindReply: 'กลุ่มนี้ผูกกับร้านอื่นอยู่ — ให้เจ้าของร้านเดิมยกเลิกผูกก่อน' });
+        await query(
+          `INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,$2,$3)
+           ON CONFLICT (group_id) DO UPDATE SET location_id=$3, bound_at=now()`,
+          [src.groupId, row.store_id, row.location_id]);
+      });
+    } catch (e) {
+      if (e.bindReply) return reply(e.bindReply);
+      throw e;
+    }
     if (!done) return reply('รหัสไม่ถูกต้องหรือหมดอายุ — สร้างรหัสใหม่ในหน้าตั้งค่า');
     await audit(done.row.created_by, done.row.store_id, 'line_group_bind', 'line_staff_group', src.groupId,
       { location_id: done.row.location_id });
@@ -2703,6 +2755,7 @@ async function handleStaffEvent(ev) {
     const locations = group.location_id ? all.filter((l) => l.id === group.location_id) : all;
     let head;
     if (cmd.kind === 'in') {
+      if (!locations.some((l) => l.active)) return reply('สาขาของกลุ่มนี้ปิดใช้งานแล้ว — ให้เจ้าของร้านผูกกลุ่มใหม่');
       const pick = pickLocation(cmd.place, locations, businessClock());
       if (pick.ask) return reply(chooseLocationMessage(pick.choices));
       if (!pick.loc) return reply(`ไม่พบสาขา "${cmd.place}"`);
@@ -2772,9 +2825,10 @@ async function lineTick(now = new Date()) {
         `UPDATE attendance a SET check_out_at = ((a.day + 1) + $1::time)::timestamptz
            FROM store_settings ss
           WHERE ss.store_id = a.store_id AND ${featureOn}
-            AND a.day < $2::date AND a.check_in_at IS NOT NULL AND a.check_out_at IS NULL`,
+            AND a.day = $2::date - 1 AND a.check_in_at IS NOT NULL AND a.check_out_at IS NULL`,
         [LINE_AUTO_CHECKOUT_AT, clock.day]);
     }
+    await q("DELETE FROM line_event_seen WHERE seen_at < now() - interval '2 days'");
     if (!staffBot) return;
     const groups = (await q(
       `SELECT g.* FROM line_staff_group g JOIN store_settings ss ON ss.store_id = g.store_id WHERE ${featureOn}`)).rows;
@@ -2790,9 +2844,12 @@ async function lineTick(now = new Date()) {
         try {
           await staffPushToGroup(g.group_id, [morningPostMessage(open)], `attendance:${g.group_id}:${clock.day}`);
         } catch (e) {
-          // Release the claim so the next tick retries; the same retry key makes
-          // LINE drop a duplicate if the first push did land.
-          await q('DELETE FROM line_daily_post WHERE group_id=$1 AND day=$2', [g.group_id, clock.day]);
+          // Transient failure → release the claim so the next tick retries (the
+          // same retry key makes LINE drop a duplicate if the push did land).
+          // Quota refused or LINE 429 → keep the claim: no post today, no
+          // minute-by-minute retries.
+          if (!e.quota && e.status !== 429)
+            await q('DELETE FROM line_daily_post WHERE group_id=$1 AND day=$2', [g.group_id, clock.day]);
           throw e;
         }
       } catch (e) { console.error('[line tick]', g.group_id, e.message); }
@@ -2859,6 +2916,11 @@ app.put('/api/locations/:id', requireOwner, async (req, res) => {
   const v = locationInput(req.body || {}, cur);
   if (!v) return res.status(400).json({ error: 'invalid location' });
   if (cur.is_default && !v.active) return res.status(400).json({ error: 'default location cannot be deactivated' });
+  if (cur.active && !v.active) {
+    const gone = await q('DELETE FROM line_staff_group WHERE store_id=$1 AND location_id=$2 RETURNING group_id', [req.user.storeId, cur.id]);
+    for (const g of gone.rows)
+      await audit(req.user.id, req.user.storeId, 'line_group_unbind', 'line_staff_group', g.group_id, { reason: 'location_deactivated' });
+  }
   const row = (await q(
     `UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6
       WHERE id=$1 AND store_id=$2 RETURNING *`,
@@ -2878,7 +2940,7 @@ app.get('/api/platform', requireOwner, async (req, res) => {
     q('SELECT channel_id, channel_secret_enc, access_token_enc FROM store_line WHERE store_id=$1', [storeId]).then((r) => r.rows[0] || {}),
     q("SELECT id, name, line_user_id IS NOT NULL AS line_linked FROM app_user WHERE store_id=$1 AND role='staff' AND active ORDER BY name", [storeId]).then((r) => r.rows),
     q('SELECT group_id, location_id, bound_at FROM line_staff_group WHERE store_id=$1 ORDER BY bound_at', [storeId]).then((r) => r.rows),
-    staffPushUsage(businessClock().day.slice(0, 7)),
+    staffPushUsage(businessClock().day.slice(0, 7), storeId),
   ]);
   res.json({
     store, feature_keys: FEATURE_KEYS,
