@@ -261,14 +261,6 @@ INSERT INTO location (store_id, name, is_default)
   SELECT s.id, 'สาขาหลัก', TRUE FROM store s
    WHERE NOT EXISTS (SELECT 1 FROM location l WHERE l.store_id = s.id AND l.is_default)
   ON CONFLICT DO NOTHING;
--- Booking mode per location (used by customer LINE booking, plan step 2/4):
--- 'direct' = book into free slots; 'approval' = request posted to the staff
--- group, expires after approval_timeout_min with no answer.
-ALTER TABLE location ADD COLUMN IF NOT EXISTS booking_mode TEXT NOT NULL DEFAULT 'direct';
-ALTER TABLE location ADD COLUMN IF NOT EXISTS approval_timeout_min INTEGER NOT NULL DEFAULT 30;
-DO $$ BEGIN
-  ALTER TABLE location ADD CONSTRAINT location_booking_mode_chk CHECK (booking_mode IN ('direct','approval'));
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TABLE ticket     ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
 UPDATE ticket t SET location_id = l.id FROM location l

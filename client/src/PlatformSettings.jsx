@@ -1,4 +1,4 @@
-// §LINE-1 owner settings: branches (hours, closed days, booking mode), feature
+// §LINE-1 owner settings: branches (hours, closed days), feature
 // toggles, owo staff bot (bind groups / staff with one-time codes, quota).
 import { useState, useEffect } from 'react'
 import { api } from './api'
@@ -31,7 +31,6 @@ function LocationEditor({ loc, flash, onSaved }) {
     setBusy(true)
     api.updateLocation(loc.id, {
       name: v.name, hours: v.hours, closed_dates: v.closed_dates, active: v.active,
-      booking_mode: v.booking_mode, approval_timeout_min: Number(v.approval_timeout_min),
     })
       .then(() => { flash('บันทึกสาขา ' + v.name + ' แล้ว'); onSaved() })
       .catch((e) => flash('บันทึกไม่สำเร็จ: ' + e.message))
@@ -66,15 +65,6 @@ function LocationEditor({ loc, flash, onSaved }) {
         <button className="btn secondary" style={{ width: 'auto', padding: '6px 12px' }} disabled={!newDate}
           onClick={() => { setV({ ...v, closed_dates: [...new Set([...v.closed_dates, newDate])].sort() }); setNewDate('') }}>เพิ่ม</button>
       </div>
-      <label htmlFor={`loc-${loc.id}-mode`}>การจอง</label>
-      <select id={`loc-${loc.id}-mode`} value={v.booking_mode} onChange={(e) => setV({ ...v, booking_mode: e.target.value })}>
-        <option value="direct">จองตรงตามช่องว่าง</option>
-        <option value="approval">รอช่างอนุมัติในกลุ่ม</option>
-      </select>
-      {v.booking_mode === 'approval' && <>
-        <label htmlFor={`loc-${loc.id}-timeout`}>หมดเวลาอนุมัติ (นาที)</label>
-        <input id={`loc-${loc.id}-timeout`} type="number" min="5" max="1440" value={v.approval_timeout_min} onChange={(e) => setV({ ...v, approval_timeout_min: e.target.value })} />
-      </>}
       {!loc.is_default && (
         <label style={checkLabel}><input type="checkbox" style={checkInput} checked={v.active} onChange={(e) => setV({ ...v, active: e.target.checked })} /> เปิดใช้สาขานี้</label>
       )}

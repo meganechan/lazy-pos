@@ -2818,7 +2818,6 @@ function cleanDates(raw) {
   if (!Array.isArray(raw) || !raw.every((d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))) return undefined;
   return [...new Set(raw)].sort();
 }
-const BOOKING_MODES = ['direct', 'approval'];
 
 // Location status: open/online = at least one staff checked in there now.
 app.get('/api/locations', async (req, res) => {
@@ -2829,7 +2828,8 @@ app.get('/api/locations', async (req, res) => {
   }));
 });
 
-const NEW_LOCATION = { name: '', hours: {}, closed_dates: [], active: true, booking_mode: 'direct', approval_timeout_min: 30 };
+// Booking mode per branch lives in the CRM's own location_booking table.
+const NEW_LOCATION = { name: '', hours: {}, closed_dates: [], active: true };
 function locationInput(b, cur = NEW_LOCATION) {
   const pick = (k, clean) => (b[k] === undefined ? cur[k] : clean(b[k]));
   const out = {
@@ -2837,12 +2837,8 @@ function locationInput(b, cur = NEW_LOCATION) {
     hours: pick('hours', cleanHours),
     closed_dates: pick('closed_dates', cleanDates),
     active: pick('active', (v) => !!v),
-    booking_mode: pick('booking_mode', (v) => v),
-    approval_timeout_min: pick('approval_timeout_min', Number),
   };
-  const ok = out.name && out.hours !== undefined && out.closed_dates !== undefined
-    && BOOKING_MODES.includes(out.booking_mode)
-    && Number.isInteger(out.approval_timeout_min) && out.approval_timeout_min >= 5 && out.approval_timeout_min <= 1440;
+  const ok = out.name && out.hours !== undefined && out.closed_dates !== undefined;
   return ok ? out : null;
 }
 
@@ -2850,9 +2846,9 @@ app.post('/api/locations', requireOwner, async (req, res) => {
   const v = locationInput(req.body || {});
   if (!v) return res.status(400).json({ error: 'invalid location' });
   const row = (await q(
-    `INSERT INTO location (store_id, name, hours, closed_dates, active, booking_mode, approval_timeout_min)
-     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-    [req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active, v.booking_mode, v.approval_timeout_min])).rows[0];
+    `INSERT INTO location (store_id, name, hours, closed_dates, active)
+     VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+    [req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active])).rows[0];
   await audit(req.user.id, req.user.storeId, 'location_create', 'location', row.id, v);
   res.json(row);
 });
@@ -2864,9 +2860,9 @@ app.put('/api/locations/:id', requireOwner, async (req, res) => {
   if (!v) return res.status(400).json({ error: 'invalid location' });
   if (cur.is_default && !v.active) return res.status(400).json({ error: 'default location cannot be deactivated' });
   const row = (await q(
-    `UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6, booking_mode=$7, approval_timeout_min=$8
+    `UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6
       WHERE id=$1 AND store_id=$2 RETURNING *`,
-    [cur.id, req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active, v.booking_mode, v.approval_timeout_min])).rows[0];
+    [cur.id, req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active])).rows[0];
   await audit(req.user.id, req.user.storeId, 'location_update', 'location', row.id, v);
   res.json(row);
 });

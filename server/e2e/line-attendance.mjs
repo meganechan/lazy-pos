@@ -73,9 +73,8 @@ before(async () => {
   hours[String(c.weekday)] = { open: openNow, close: null };
   mainLoc = (await h.request('/api/locations')).body.find((l) => l.is_default);
   assert.equal((await h.request(`/api/locations/${mainLoc.id}`, { name: 'สาขาหลัก', hours }, 'PUT')).status, 200);
-  const second = await h.request('/api/locations', { name: 'สาขารอง', hours: { [String(c.weekday)]: { open: openNow } }, booking_mode: 'approval', approval_timeout_min: 30 });
+  const second = await h.request('/api/locations', { name: 'สาขารอง', hours: { [String(c.weekday)]: { open: openNow } }});
   assert.equal(second.status, 200); secondLoc = second.body;
-  assert.equal(secondLoc.booking_mode, 'approval');
 });
 after(async () => { await h?.close(); fake.close(); });
 
