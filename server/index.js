@@ -19,6 +19,7 @@ import { createBeamBoltAdapter } from './adapters/beamBolt.js';
 import { createLineAdapter, createLineClient, verifyLineSignature, retryKeyFor } from './adapters/line.js';
 import { secretBox } from './secret-box.js';
 import * as lineHooks from './line-hooks.js';
+import { crm } from './crm.js';
 import {
   businessClock, morningPostDue, autoCheckoutDue, parseCommand, pickLocation,
   morningPostMessage, chooseLocationMessage, summaryText, validHhmm,
@@ -740,6 +741,8 @@ app.post('/api/webhooks/beam', async (req, res) => {
 
 // ---- AUTH GATE: everything below /api/* requires a valid session ----
 app.use('/api', requireAuth);
+// §CRM-1 appointments / booking settings / CRM (server/crm.js), staff session required.
+app.use('/api', crm.router);
 
 // Logout — destroy current session.
 app.post('/api/auth/logout', async (req, res) => {
@@ -2522,6 +2525,7 @@ if (!staffBot) console.log('[line] staff bot not configured (LINE_STAFF_CHANNEL_
 const STAFF_PUSH_LIMIT = Number(process.env.LINE_STAFF_PUSH_LIMIT) || 300;
 const LINE_AUTO_CHECKOUT_AT = process.env.LINE_AUTO_CHECKOUT_AT || '02:00';
 const BIND_CODE_TTL_MIN = 15;
+crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id) });
 
 async function ensureDefaultLocations(query) {
   await query(`INSERT INTO location (store_id, name, is_default)
@@ -2982,4 +2986,5 @@ withRetry(bootstrap).then(() => {
   app.listen(PORT, () => console.log(`[lazy-pos] listening on :${PORT}`));
   const tickMs = Number(process.env.LINE_TICK_MS) || 60_000;
   setInterval(() => lineTick().catch((e) => console.error('[line tick]', e.message)), tickMs).unref();
+  setInterval(() => crm.tick().catch((e) => console.error('[crm tick]', e.message)), tickMs).unref();
 }).catch(e => { console.error(e); process.exit(1); });

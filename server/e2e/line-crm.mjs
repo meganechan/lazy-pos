@@ -1,0 +1,258 @@
+// §CRM-1 customer LINE booking + CRM, end to end against a real disposable
+// PostgreSQL (E2E_PG_URL) and a fake LINE API (LINE_API_BASE). Nothing real
+// is contacted. Run: E2E_PG_URL=postgres://... node e2e/line-crm.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
+import { createHmac, randomBytes } from 'node:crypto';
+import { startServer } from './harness.mjs';
+
+// ---- fake LINE Messaging API: records every call ----
+const calls = [];
+const fake = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    calls.push({ path: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
+    res.setHeader('content-type', 'application/json');
+    res.end('{}');
+  });
+});
+fake.listen(0, '127.0.0.1'); await once(fake, 'listening');
+
+const SECRET = 'shop-secret-' + randomBytes(4).toString('hex');
+const TOKEN = 'shop-token-' + randomBytes(4).toString('hex');
+const h = await startServer({ env: {
+  LINE_API_BASE: `http://127.0.0.1:${fake.address().port}`,
+  SETTINGS_ENC_KEY: randomBytes(32).toString('base64'),
+  LINE_TICK_MS: '200',
+} });
+const { request, db, base } = h;
+const put = (path, body) => request(path, body, 'PUT');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const bkkDay = (offset) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date(Date.now() + offset * 864e5));
+const allWeek = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((d) => [String(d), { open: '10:00', close: '20:00' }]));
+const DAY = bkkDay(2);
+
+// ---- setup: LINE creds, feature on, hours, 2nd location (approval), 2nd staff ----
+assert.equal((await put('/api/platform/line', { channel_id: '2010000000', channel_secret: SECRET, access_token: TOKEN })).status, 200);
+assert.equal((await put('/api/platform/features', { features: { line_booking: true } })).status, 200);
+const locs = (await request('/api/locations')).body;
+const mainLoc = locs.find((l) => l.is_default);
+assert.equal((await put(`/api/locations/${mainLoc.id}`, { hours: allWeek })).status, 200);
+const second = (await request('/api/locations', { name: 'สาขารอง', hours: allWeek })).body;
+assert.equal((await put('/api/booking/settings', { baht_per_point: 50, locations: [{ location_id: second.id, mode: 'approval', approval_minutes: 30 }] })).status, 200);
+await request('/api/users', { name: 'ช่างบี', role: 'staff', pin: '4321' });
+const staff = (await db.query("SELECT id, name FROM app_user WHERE role='staff' ORDER BY id")).rows;
+assert.ok(staff.length >= 2);
+const svc = (await db.query("SELECT id, duration_min FROM service WHERE store_id=1 AND active AND NOT COALESCE(is_addon,false) ORDER BY id LIMIT 1")).rows[0];
+
+// ---- webhook helpers ----
+const user = (n) => 'U' + String(n).padStart(32, '0');
+let tokenSeq = 0;
+async function hook(events, { secret = SECRET, code = 'LAZY01' } = {}) {
+  const body = JSON.stringify({ destination: 'x', events });
+  const sig = createHmac('sha256', secret).update(body).digest('base64');
+  return (await fetch(`${base}/line/webhook/${code}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-line-signature': sig }, body })).status;
+}
+const ev = (uid, extra) => ({ source: { type: 'user', userId: uid }, replyToken: 'rt' + ++tokenSeq, timestamp: Date.now(), mode: 'active', ...extra });
+const postback = (uid, data, params) => ev(uid, { type: 'postback', postback: { data, ...(params ? { params } : {}) } });
+const text = (uid, t) => ev(uid, { type: 'message', message: { type: 'text', id: String(tokenSeq), text: t } });
+// Send one event, return the reply message LINE got for its reply token.
+async function say(e) {
+  const before = calls.length;
+  assert.equal(await hook([e]), 200);
+  const r = calls.slice(before).find((c) => c.path === '/v2/bot/message/reply' && c.body.replyToken === e.replyToken);
+  assert.ok(r, 'no reply for ' + JSON.stringify(e));
+  assert.equal(r.auth, `Bearer ${TOKEN}`);
+  return r.body.messages[0];
+}
+const qrData = (m) => (m.quickReply?.items || []).map((i) => i.action.data);
+const pushesTo = (uid) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === uid);
+
+async function register(uid, name, consent = '1') {
+  let m = await say(postback(uid, 'a=book'));
+  assert.match(m.text, /ชื่อเล่น/);
+  m = await say(text(uid, name));
+  assert.match(m.text, /เบอร์/);
+  m = await say(text(uid, '081-234-5678'));
+  assert.match(m.text, /เก็บชื่อ เบอร์โทร และ LINE ID/); // PDPA notice
+  assert.deepEqual(qrData(m), ['a=consent&v=1', 'a=consent&v=0']);
+  return say(postback(uid, `a=consent&v=${consent}`));
+}
+async function toConfirm(uid, locId, staffId, time) {
+  await say(postback(uid, 'a=book'));
+  await say(postback(uid, `a=loc&id=${locId}`));
+  await say(postback(uid, `a=svc&id=${svc.id}`));
+  await say(postback(uid, `a=staff&id=${staffId}`));
+  let slots = await say(postback(uid, 'a=date', { date: DAY }));
+  for (let i = 0; i < 5 && !qrData(slots).includes(`a=time&t=${time}`); i++) {
+    const more = qrData(slots).find((x) => x.startsWith('a=more'));
+    if (!more) break;
+    slots = await say(postback(uid, more));
+  }
+  assert.ok(qrData(slots).includes(`a=time&t=${time}`), JSON.stringify(qrData(slots)));
+  const sum = await say(postback(uid, `a=time&t=${time}`));
+  assert.deepEqual(qrData(sum), ['a=confirm', 'a=stop']);
+}
+
+try {
+  test('webhook identity: bad signature, other store secret, unknown shop', async () => {
+    assert.equal(await hook([postback(user(1), 'a=book')], { secret: 'wrong' }), 401);
+    assert.equal(await hook([postback(user(1), 'a=book')], { code: 'NOPE99' }), 404);
+    const su = await fetch(`${base}/api/auth/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ shop_name: 'อีกร้าน', owner_name: 'o', owner_pin: '1111' }) });
+    assert.equal(su.status, 200);
+    const code = (await db.query('SELECT code FROM store WHERE id<>1 ORDER BY id DESC LIMIT 1')).rows[0].code;
+    assert.equal(await hook([postback(user(1), 'a=book')], { code }), 401); // store A's secret on store B
+    assert.equal((await db.query('SELECT count(*)::int n FROM customer_line')).rows[0].n, 0);
+  });
+
+  test('first contact registers (name, phone, PDPA + consent) then goes to booking', async () => {
+    const m = await register(user(1), 'แอน');
+    assert.deepEqual(qrData(m), [`a=loc&id=${mainLoc.id}`, `a=loc&id=${second.id}`]);
+    const row = (await db.query('SELECT cl.member_id, cl.pdpa_ack_at, m.name, m.phone FROM customer_line cl JOIN member m ON m.id=cl.member_id WHERE cl.line_user_id=$1', [user(1)])).rows[0];
+    assert.equal(row.name, 'แอน'); assert.equal(row.phone, '0812345678'); assert.ok(row.pdpa_ack_at);
+    const c = (await db.query('SELECT granted, source FROM marketing_consent WHERE member_id=$1', [row.member_id])).rows;
+    assert.deepEqual(c, [{ granted: true, source: 'line_register' }]);
+    // Known user skips registration.
+    assert.match((await say(postback(user(1), 'a=book'))).text, /สาขาไหน/);
+  });
+
+  test('direct booking confirms; same slot is then gone', async () => {
+    await toConfirm(user(1), mainLoc.id, staff[0].id, '11:00');
+    const m = await say(postback(user(1), 'a=confirm'));
+    assert.match(m.text, /จองแล้ว ✅/);
+    const a = (await db.query("SELECT status, staff_user_id FROM appointment WHERE location_id=$1", [mainLoc.id])).rows;
+    assert.deepEqual(a, [{ status: 'confirmed', staff_user_id: staff[0].id }]);
+    assert.equal(pushesTo(user(1)).length, 0); // reply only, no push
+    await register(user(2), 'บี');
+    await say(postback(user(2), `a=loc&id=${mainLoc.id}`));
+    await say(postback(user(2), `a=svc&id=${svc.id}`));
+    await say(postback(user(2), `a=staff&id=${staff[0].id}`));
+    const slots = await say(postback(user(2), 'a=date', { date: DAY }));
+    assert.ok(!qrData(slots).includes('a=time&t=11:00'));
+  });
+
+  test('two customers confirming the same staff + time at once: exactly one booking', async () => {
+    await register(user(3), 'ซี');
+    await toConfirm(user(2), mainLoc.id, staff[1].id, '14:00');
+    await toConfirm(user(3), mainLoc.id, staff[1].id, '14:00');
+    const e2 = postback(user(2), 'a=confirm'); const e3 = postback(user(3), 'a=confirm');
+    const before = calls.length;
+    await Promise.all([hook([e2]), hook([e3])]);
+    const replies = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply').map((c) => c.body.messages[0].text);
+    assert.equal(replies.filter((t) => /จองแล้ว/.test(t)).length, 1, replies.join(' | '));
+    const n = (await db.query("SELECT count(*)::int n FROM appointment WHERE staff_user_id=$1 AND status='confirmed'", [staff[1].id])).rows[0].n;
+    assert.equal(n, 1);
+  });
+
+  test('approval location: pending, concurrent confirm/reject has one winner, customer pushed once', async () => {
+    await register(user(4), 'ดี');
+    await toConfirm(user(4), second.id, 0, '15:00');
+    const m = await say(postback(user(4), 'a=confirm'));
+    assert.match(m.text, /ร้านจะยืนยันภายใน 30 นาที/);
+    const a = (await db.query("SELECT id, status, expires_at FROM appointment WHERE location_id=$1", [second.id])).rows[0];
+    assert.equal(a.status, 'pending'); assert.ok(a.expires_at > new Date());
+    const [c, r] = await Promise.all([request(`/api/appointments/${a.id}/confirm`, {}), request(`/api/appointments/${a.id}/reject`, {})]);
+    assert.deepEqual([c.status, r.status].sort(), [200, 409]);
+    assert.equal((await request(`/api/appointments/${a.id}/confirm`, {})).status, 409); // late double click
+    const p = pushesTo(user(4));
+    assert.equal(p.length, 1);
+    assert.match(p[0].body.messages[0].text, c.status === 200 ? /ยืนยันนัดแล้ว/ : /ไม่สะดวก/);
+  });
+
+  test('expiry: tick marks expired once, tells the customer, late confirm refused', async () => {
+    await register(user(5), 'อี');
+    await toConfirm(user(5), second.id, 0, '16:00');
+    await say(postback(user(5), 'a=confirm'));
+    const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
+    await db.query("UPDATE appointment SET expires_at=now() - interval '1 second' WHERE id=$1", [id]);
+    // Guard is the UPDATE itself, not the tick: refused even before the tick runs.
+    const late = await request(`/api/appointments/${id}/confirm`, {});
+    assert.equal(late.status, 409); assert.equal(late.body.error, 'expired');
+    for (let i = 0; i < 30 && !pushesTo(user(5)).length; i++) await sleep(100);
+    assert.equal((await db.query('SELECT status FROM appointment WHERE id=$1', [id])).rows[0].status, 'expired');
+    await sleep(500);
+    const p = pushesTo(user(5));
+    assert.equal(p.length, 1);
+    assert.match(p[0].body.messages[0].text, /ยังไม่ยืนยัน/);
+  });
+
+  test('my appointments + customer cancel; reminder pushed once', async () => {
+    const mine = await say(postback(user(1), 'a=mine'));
+    assert.match(mine.text, /ยืนยันแล้ว/);
+    const id = Number(qrData(mine).find((d) => d.startsWith('a=cancel'))?.split('id=')[1]);
+    assert.ok(id);
+    assert.match((await say(postback(user(1), `a=cancel&id=${id}`))).text, /ยกเลิกนัด/);
+    assert.equal((await db.query('SELECT status FROM appointment WHERE id=$1', [id])).rows[0].status, 'cancelled');
+    // Someone else's appointment id cannot be cancelled.
+    const other = (await db.query("SELECT id FROM appointment WHERE status='confirmed' LIMIT 1")).rows[0].id;
+    assert.match((await say(postback(user(1), `a=cancel&id=${other}`))).text, /ยกเลิกไม่ได้/);
+    // Reminder: move user 2's appointment to start in 1 h, booked long ago.
+    await db.query("UPDATE appointment SET starts_at=now()+interval '1 hour', ends_at=now()+interval '2 hours', created_at=now()-interval '1 day' WHERE id=$1", [other]);
+    const owner = (await db.query('SELECT cl.line_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE a.id=$1', [other])).rows[0].line_user_id;
+    for (let i = 0; i < 30 && !pushesTo(owner).some((c) => /เตือนนัด/.test(c.body.messages[0].text)); i++) await sleep(100);
+    await sleep(500);
+    assert.equal(pushesTo(owner).filter((c) => /เตือนนัด/.test(c.body.messages[0].text)).length, 1);
+  });
+
+  test('points from paid closed bills; consent change is appended; promo only to consented', async () => {
+    const memberId = (await db.query('SELECT member_id FROM customer_line WHERE line_user_id=$1', [user(1)])).rows[0].member_id;
+    const t = (await request('/api/tickets', { member_id: memberId })).body;
+    assert.equal((await request(`/api/tickets/${t.id}/items`, { service_id: svc.id, quoted_price: 650 })).status, 200);
+    const total = (await request(`/api/tickets/${t.id}`)).body.total;
+    const pay = await request(`/api/tickets/${t.id}/payments`, { method: "cash", amount: Number(total) });
+    assert.equal(pay.status, 200, JSON.stringify({ total, pay: pay.body }));
+    const crm = (await request(`/api/crm/members/${memberId}`)).body;
+    assert.equal(crm.points, Math.floor(Number(total) / 50));
+    assert.match((await say(postback(user(1), 'a=points'))).text, new RegExp(`แต้มสะสม ${crm.points} แต้ม`));
+    await say(postback(user(1), 'a=consent&v=0'));
+    const hist = (await request(`/api/crm/members/${memberId}`)).body.consent_history;
+    assert.deepEqual(hist.map((x) => x.granted), [false, true]);
+    // Consented now: users 2,3,4,5 (registered with v=1); user 1 withdrew.
+    const dry = await request('/api/crm/push', { text: 'โปร', dry_run: true });
+    assert.equal(dry.body.recipients, 4);
+    const sent = await request('/api/crm/push', { text: 'โปรเดือนนี้', member_ids: [memberId] });
+    assert.equal(sent.body.recipients, 0); // withdrawn → not reachable for promos
+    const before = calls.length;
+    assert.equal((await request('/api/crm/push', { text: 'โปรเดือนนี้' })).body.sent, 4);
+    const mc = calls.slice(before).filter((c) => c.path === '/v2/bot/message/multicast');
+    assert.equal(mc.length, 1);
+    assert.ok(!mc[0].body.to.includes(user(1)));
+  });
+
+  test('staff group (owo bot) decision: unlinked asked to link, linked confirms once, second press told', async () => {
+    process.env.LINE_API_BASE = `http://127.0.0.1:${fake.address().port}`;
+    const { crm } = await import('../crm.js'); // in-process, same test DB
+    crm.init({ pool: db, q: (t, p) => db.query(t, p), audit: async () => {}, lineConfig: async () => ({ token: TOKEN }), storeFeatures: async () => ({ line_booking: true }) });
+    await toConfirm(user(3), second.id, 0, '17:00');
+    await say(postback(user(3), 'a=confirm'));
+    const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
+    const replies = [];
+    const msg = (t) => ({ type: 'message', message: { type: 'text', text: t }, source: { type: 'group', groupId: 'G1', userId: 'Uowo' } });
+    const ctx = (staffUser) => ({ storeId: 1, staffUser, reply: async (m) => replies.push(m.text) });
+    assert.equal(await crm.handleStaffGroupEvent(ctx(null), msg(`ยืนยัน #${id}`)), true);
+    assert.match(replies.at(-1), /ผูก LINE/);
+    assert.equal(await crm.handleStaffGroupEvent(ctx(null), msg('เข้างาน')), false); // not ours
+    await Promise.all([crm.handleStaffGroupEvent(ctx(staff[0]), msg(`ยืนยัน #${id}`)), crm.handleStaffGroupEvent(ctx(staff[1]), msg(`ปฏิเสธ #${id}`))]);
+    assert.equal(replies.slice(-2).filter((t) => /แจ้งลูกค้าแล้ว/.test(t)).length, 1, replies.join(' | '));
+    assert.equal(replies.slice(-2).filter((t) => /ตอบไปแล้ว/.test(t)).length, 1);
+    assert.equal(pushesTo(user(3)).filter((c) => /ยืนยันนัดแล้ว|ไม่สะดวก/.test(c.body.messages[0].text)).length, 1);
+  });
+
+  test('staff cannot change booking settings or push promos; feature off = bot silent', async () => {
+    const staffLogin = await (await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ userId: staff[0].id, pin: '5678' }) })).json();
+    const sh = { authorization: `Bearer ${staffLogin.token}`, 'content-type': 'application/json' };
+    assert.equal((await fetch(`${base}/api/crm/push`, { method: 'POST', headers: sh, body: '{"text":"x"}' })).status, 403);
+    assert.equal((await fetch(`${base}/api/booking/settings`, { method: 'PUT', headers: sh, body: '{}' })).status, 403);
+    assert.equal((await fetch(`${base}/api/appointments?date=${DAY}`, { headers: sh })).status, 200);
+    await put('/api/platform/features', { features: { line_booking: false } });
+    const before = calls.length;
+    assert.equal(await hook([postback(user(1), 'a=book')]), 200);
+    assert.equal(calls.length, before);
+  });
+} finally {
+  test('cleanup', async () => { if (process.env.E2E_LOG) console.log(h.log().slice(-3000)); await h.close(); fake.close(); });
+}

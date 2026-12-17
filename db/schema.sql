@@ -326,3 +326,72 @@ CREATE TABLE IF NOT EXISTS line_push_usage (
   recipients INTEGER NOT NULL DEFAULT 0,
   pushes     INTEGER NOT NULL DEFAULT 0
 );
+
+-- §CRM-1 Customer LINE booking + CRM on the store's own LINE OA (desk
+-- lazy-pos-crm). All idempotent; nothing here alters tables owned elsewhere.
+--
+-- Verified LINE user of the store OA ↔ member. line_user_id only ever comes
+-- from a webhook whose signature matched that store's channel secret (it is
+-- per provider, so the same person has another id on the owo staff OA — not
+-- merged on purpose). member.line_user_id (staff-editable) is NOT identity.
+CREATE TABLE IF NOT EXISTS customer_line (
+  store_id         INTEGER NOT NULL REFERENCES store(id),
+  line_user_id     TEXT NOT NULL,
+  member_id        INTEGER REFERENCES member(id),
+  chat_state       JSONB NOT NULL DEFAULT '{}',   -- {step, intent, data}; ignored after state_expires_at
+  state_expires_at TIMESTAMPTZ,
+  pdpa_ack_at      TIMESTAMPTZ,                   -- privacy notice shown + registration completed
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, line_user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS customer_line_member_uniq ON customer_line(member_id) WHERE member_id IS NOT NULL;
+
+-- Marketing consent history (append-only): the latest row per member decides.
+CREATE TABLE IF NOT EXISTS marketing_consent (
+  id         SERIAL PRIMARY KEY,
+  store_id   INTEGER NOT NULL REFERENCES store(id),
+  member_id  INTEGER NOT NULL REFERENCES member(id),
+  granted    BOOLEAN NOT NULL,
+  source     TEXT NOT NULL,                       -- line_register | line_chat
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS marketing_consent_member ON marketing_consent(member_id, id DESC);
+
+-- Booking mode per location (row missing = direct, 30 min).
+CREATE TABLE IF NOT EXISTS location_booking (
+  location_id      INTEGER PRIMARY KEY REFERENCES location(id),
+  store_id         INTEGER NOT NULL REFERENCES store(id),
+  mode             TEXT NOT NULL DEFAULT 'direct' CHECK (mode IN ('direct','approval')),
+  approval_minutes INTEGER NOT NULL DEFAULT 30 CHECK (approval_minutes BETWEEN 5 AND 1440)
+);
+
+CREATE TABLE IF NOT EXISTS store_crm (
+  store_id       INTEGER PRIMARY KEY REFERENCES store(id),
+  baht_per_point INTEGER NOT NULL DEFAULT 100 CHECK (baht_per_point > 0),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Appointments. A slot is held by confirmed rows and by pending rows until
+-- expires_at. No-double-booking is enforced in one transaction under a
+-- per-store advisory lock (server/crm.js book()), not by a btree_gist
+-- exclusion constraint (needs an extension the managed DB user may lack).
+-- Status changes are single conditional UPDATEs (pending → one outcome, once).
+CREATE TABLE IF NOT EXISTS appointment (
+  id            SERIAL PRIMARY KEY,
+  store_id      INTEGER NOT NULL REFERENCES store(id),
+  location_id   INTEGER NOT NULL REFERENCES location(id),
+  member_id     INTEGER REFERENCES member(id),
+  service_id    INTEGER REFERENCES service(id),
+  staff_user_id INTEGER NOT NULL REFERENCES app_user(id),
+  starts_at     TIMESTAMPTZ NOT NULL,
+  ends_at       TIMESTAMPTZ NOT NULL CHECK (ends_at > starts_at),
+  status        TEXT NOT NULL CHECK (status IN ('pending','confirmed','rejected','expired','cancelled')),
+  source        TEXT NOT NULL DEFAULT 'line',
+  expires_at    TIMESTAMPTZ,
+  decided_by    INTEGER REFERENCES app_user(id),
+  decided_at    TIMESTAMPTZ,
+  reminded_at   TIMESTAMPTZ,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS appointment_store_time ON appointment(store_id, starts_at);
+CREATE INDEX IF NOT EXISTS appointment_pending ON appointment(expires_at) WHERE status='pending';

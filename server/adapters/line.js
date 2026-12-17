@@ -81,6 +81,16 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
     },
     groupMemberCount: async (groupId) =>
       (await call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/members/count`)).count,
+    // Up to 500 user ids per call; quota counts each recipient (§CRM-1 promotions).
+    async multicast(to, messages, retryKey) {
+      try {
+        await call('POST', '/v2/bot/message/multicast', { to, messages }, retryKey ? { 'X-Line-Retry-Key': retryKey } : {});
+        return { duplicate: false };
+      } catch (e) {
+        if (e.status === 409 && retryKey) return { duplicate: true };
+        throw e;
+      }
+    },
     groupMemberProfile: (groupId, userId) =>
       call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`),
   };
