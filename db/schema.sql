@@ -259,7 +259,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS location_one_default ON location(store_id) WHE
 -- Every store has exactly one default location (existing data lands there).
 INSERT INTO location (store_id, name, is_default)
   SELECT s.id, 'สาขาหลัก', TRUE FROM store s
-   WHERE NOT EXISTS (SELECT 1 FROM location l WHERE l.store_id = s.id AND l.is_default);
+   WHERE NOT EXISTS (SELECT 1 FROM location l WHERE l.store_id = s.id AND l.is_default)
+  ON CONFLICT DO NOTHING;
 -- Booking mode per location (used by customer LINE booking, plan step 2/4):
 -- 'direct' = book into free slots; 'approval' = request posted to the staff
 -- group, expires after approval_timeout_min with no answer.
