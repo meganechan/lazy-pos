@@ -59,6 +59,10 @@ export function CrmSettings({ flash }) {
   const [s, setS] = useState(null)
   const [cred, setCred] = useState({ channel_id: '', channel_secret: '', access_token: '' })
   const [promo, setPromo] = useState({ text: '', service_id: '', within_days: '' })
+  // One key per composed promotion: a double click or a retry after a failed
+  // send reuses it, so nobody gets the same promotion twice. New text = new key.
+  const [promoKey, setPromoKey] = useState(() => crypto.randomUUID())
+  const changed = () => { setAudience(null); setPromoKey(crypto.randomUUID()) }
   const [audience, setAudience] = useState(null)
   const [services, setServices] = useState([])
   const load = () => Promise.all([api.platform(), api.bookingSettings()]).then(([pp, ss]) => {
@@ -74,12 +78,13 @@ export function CrmSettings({ flash }) {
     .then(() => { flash('บันทึกการจองแล้ว'); load() }).catch((e) => flash(e.message))
   const setLoc = (id, patch) => setS({ ...s, locations: s.locations.map((l) => (l.location_id === id ? { ...l, ...patch } : l)) })
   const promoBody = (dry) => ({
-    text: promo.text, dry_run: dry,
+    text: promo.text, dry_run: dry, idempotency_key: promoKey,
     ...(promo.service_id ? { service_id: Number(promo.service_id), within_days: Number(promo.within_days) || undefined } : {}),
   })
   const countPromo = () => api.crmPush(promoBody(true)).then((r) => setAudience(r.recipients)).catch((e) => flash(e.message))
   const sendPromo = () => window.confirm(`ส่งถึง ${audience} คน (นับโควต้า LINE ของร้านตามจำนวนคน)?`) &&
-    api.crmPush(promoBody(false)).then((r) => { flash(`ส่งแล้ว ${r.sent} คน`); setAudience(null) }).catch((e) => flash(e.message))
+    api.crmPush(promoBody(false)).then((r) => { flash(`ส่งแล้ว ${r.sent} คน`); changed() })
+      .catch((e) => flash(e.status === 502 ? `ส่งได้บางส่วน (${e.body?.sent ?? 0} คน) — กดส่งอีกครั้ง จะไม่ซ้ำคนเดิม` : e.message))
   const cl = p.customer_line
 
   return (
@@ -116,6 +121,15 @@ export function CrmSettings({ flash }) {
                 disabled={l.mode === 'approval'} onChange={(e) => setLoc(l.location_id, { notify_staff: e.target.checked })} />
               แจ้งกลุ่มช่างเมื่อจอง/ยกเลิก
             </label>
+            <div style={{ ...row, width: '100%' }}>
+              <span className="meta">ช่างที่รับจองสาขานี้ (ไม่เลือก = ทุกคน):</span>
+              {s.staff.map((u) => (
+                <label key={u.id} style={{ display: 'flex', alignItems: 'center', gap: 4, margin: 0, fontWeight: 500 }}>
+                  <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={l.staff_ids.includes(u.id)}
+                    onChange={(e) => setLoc(l.location_id, { staff_ids: e.target.checked ? [...l.staff_ids, u.id] : l.staff_ids.filter((x) => x !== u.id) })} /> {u.name}
+                </label>
+              ))}
+            </div>
           </div>
         ))}
         <div className="meta">แจ้งกลุ่มช่างนับโควต้าบอท owo (ใช้ร่วมทุกร้าน 300/เดือน) ตามจำนวนคนในกลุ่ม ต่อ 1 ข้อความ</div>
@@ -130,14 +144,14 @@ export function CrmSettings({ flash }) {
         <h3 style={{ margin: '0 0 8px' }}>ส่งโปรโมชันทาง LINE</h3>
         <div className="meta">ส่งเฉพาะลูกค้าที่ยินยอมรับข่าวสาร · นับโควต้า push ของ OA ร้านตามจำนวนคน</div>
         <label htmlFor="promo-text">ข้อความ</label>
-        <textarea id="promo-text" rows={3} maxLength={2000} value={promo.text} onChange={(e) => { setPromo({ ...promo, text: e.target.value }); setAudience(null) }} />
+        <textarea id="promo-text" rows={3} maxLength={2000} value={promo.text} onChange={(e) => { setPromo({ ...promo, text: e.target.value }); changed() }} />
         <div style={{ ...row, marginTop: 6 }}>
-          <select aria-label="เคยใช้บริการ" style={{ flex: 1 }} value={promo.service_id} onChange={(e) => { setPromo({ ...promo, service_id: e.target.value }); setAudience(null) }}>
+          <select aria-label="เคยใช้บริการ" style={{ flex: 1 }} value={promo.service_id} onChange={(e) => { setPromo({ ...promo, service_id: e.target.value }); changed() }}>
             <option value="">ลูกค้าทุกคน (ที่ยินยอม)</option>
             {services.map((sv) => <option key={sv.id} value={sv.id}>เคยใช้ {sv.name}</option>)}
           </select>
           {promo.service_id && <input type="number" min="1" placeholder="ภายในกี่วัน" aria-label="ภายในกี่วัน" style={{ width: 120 }}
-            value={promo.within_days} onChange={(e) => { setPromo({ ...promo, within_days: e.target.value }); setAudience(null) }} />}
+            value={promo.within_days} onChange={(e) => { setPromo({ ...promo, within_days: e.target.value }); changed() }} />}
         </div>
         <div style={{ ...row, marginTop: 8 }}>
           <button className="btn ghost" style={{ width: 'auto' }} disabled={!promo.text.trim()} onClick={countPromo}>นับผู้รับ</button>

@@ -10,11 +10,17 @@ import { startServer } from './harness.mjs';
 
 // ---- fake LINE Messaging API: records every call ----
 const calls = [];
+// failOnce: 'push:<to>' or 'multicast' → the next such call answers 500 once.
+const failOnce = new Set();
 const fake = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
-    calls.push({ path: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
+    const b = body ? JSON.parse(body) : null;
+    const k = req.url === '/v2/bot/message/push' ? `push:${b.to}` : req.url === '/v2/bot/message/multicast' ? 'multicast' : null;
+    const fail = k && failOnce.delete(k);
+    calls.push({ path: req.url, auth: req.headers.authorization, body: b, failed: !!fail });
+    res.statusCode = fail ? 500 : 200;
     res.setHeader('content-type', 'application/json');
     res.end('{}');
   });
@@ -76,7 +82,7 @@ async function say(e) {
   return r.body.messages[0];
 }
 const qrData = (m) => (m.quickReply?.items || []).map((i) => i.action.data);
-const pushesTo = (uid) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === uid);
+const pushesTo = (uid) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === uid && !c.failed);
 
 async function register(uid, name, consent = '1') {
   let m = await say(postback(uid, 'a=book'));
@@ -184,6 +190,7 @@ try {
     await toConfirm(user(5), second.id, 0, '16:00');
     await say(postback(user(5), 'a=confirm'));
     const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
+    failOnce.add(`push:${user(5)}`); // first "not confirmed" push fails → must be retried
     await db.query("UPDATE appointment SET expires_at=now() - interval '1 second' WHERE id=$1", [id]);
     // Guard is the UPDATE itself, not the tick: refused even before the tick runs.
     const late = await request(`/api/appointments/${id}/confirm`, {});
@@ -194,6 +201,8 @@ try {
     const p = pushesTo(user(5));
     assert.equal(p.length, 1);
     assert.match(p[0].body.messages[0].text, /ยังไม่ยืนยัน/);
+    assert.equal(calls.filter((c) => c.failed && c.body?.to === user(5)).length, 1); // failed once, then delivered
+    assert.equal((await db.query('SELECT notified_status FROM appointment WHERE id=$1', [id])).rows[0].notified_status, 'expired');
   });
 
   test('my appointments + customer cancel; reminder pushed once', async () => {
@@ -228,16 +237,33 @@ try {
     await say(postback(user(1), 'a=consent&v=0'));
     const hist = (await request(`/api/crm/members/${memberId}`)).body.consent_history;
     assert.deepEqual(hist.map((x) => x.granted), [false, true]);
-    // Consented now: users 2,3,4,5 (registered with v=1); user 1 withdrew.
+    // Consented now: users 2,3,4,5 (registered with v=1); user 1 withdrew. (users 6,7 register later)
     const dry = await request('/api/crm/push', { text: 'โปร', dry_run: true });
     assert.equal(dry.body.recipients, 4);
-    const sent = await request('/api/crm/push', { text: 'โปรเดือนนี้', member_ids: [memberId] });
+    assert.equal((await request('/api/crm/push', { text: 'x' })).status, 400); // key required for a real send
+    const sent = await request('/api/crm/push', { text: 'โปรเดือนนี้', member_ids: [memberId], idempotency_key: 'promo-0001' });
     assert.equal(sent.body.recipients, 0); // withdrawn → not reachable for promos
+    // First try: LINE fails → 502, nothing recorded as sent; retry with the same key sends once.
+    failOnce.add('multicast');
+    const fail = await request('/api/crm/push', { text: 'โปรเดือนนี้', idempotency_key: 'promo-0002' });
+    assert.equal(fail.status, 502); assert.equal(fail.body.sent, 0);
     const before = calls.length;
-    assert.equal((await request('/api/crm/push', { text: 'โปรเดือนนี้' })).body.sent, 4);
-    const mc = calls.slice(before).filter((c) => c.path === '/v2/bot/message/multicast');
+    assert.equal((await request('/api/crm/push', { text: 'โปรเดือนนี้', idempotency_key: 'promo-0002' })).body.sent, 4);
+    // Double click / client retry with the same key: nobody gets it twice, even concurrently.
+    const again = await Promise.all([1, 2].map(() => request('/api/crm/push', { text: 'โปรเดือนนี้', idempotency_key: 'promo-0002' })));
+    assert.deepEqual(again.map((r) => r.body.sent), [0, 0]);
+    const mc = calls.slice(before).filter((c) => c.path === '/v2/bot/message/multicast' && !c.failed);
     assert.equal(mc.length, 1);
+    assert.equal(mc[0].body.to.length, 4);
     assert.ok(!mc[0].body.to.includes(user(1)));
+    // Concurrent first sends with one fresh key: exactly 4 recipients in total.
+    const b2 = calls.length;
+    const dup = await Promise.all([1, 2].map(() => request('/api/crm/push', { text: 'โปร 2', idempotency_key: 'promo-0003' })));
+    assert.equal(dup.reduce((n, r) => n + r.body.sent, 0), 4);
+    assert.equal(calls.slice(b2).filter((c) => c.path === '/v2/bot/message/multicast').reduce((n, c) => n + c.body.to.length, 0), 4);
+    // Consent history cannot be rewritten in the database either.
+    await assert.rejects(db.query('UPDATE marketing_consent SET granted=true WHERE member_id=$1', [memberId]), /append-only/);
+    await assert.rejects(db.query('DELETE FROM marketing_consent WHERE member_id=$1', [memberId]), /append-only/);
   });
 
   test('staff group (owo bot) decision: unlinked asked to link, linked confirms once, second press told', async () => {
@@ -253,10 +279,53 @@ try {
     assert.equal(await crm.handleStaffGroupEvent(ctx(null), msg(`ยืนยัน #${id}`)), true);
     assert.match(replies.at(-1), /ผูก LINE/);
     assert.equal(await crm.handleStaffGroupEvent(ctx(null), msg('เข้างาน')), false); // not ours
+    // A group bound to the main branch cannot decide a second-branch request.
+    await crm.handleStaffGroupEvent({ ...ctx(staff[0]), locationId: mainLoc.id }, msg(`ยืนยัน #${id}`));
+    assert.match(replies.at(-1), /ไม่พบคำขอ/);
+    assert.equal((await db.query('SELECT status FROM appointment WHERE id=$1', [id])).rows[0].status, 'pending');
     await Promise.all([crm.handleStaffGroupEvent(ctx(staff[0]), msg(`ยืนยัน #${id}`)), crm.handleStaffGroupEvent(ctx(staff[1]), msg(`ปฏิเสธ #${id}`))]);
     assert.equal(replies.slice(-2).filter((t) => /แจ้งลูกค้าแล้ว/.test(t)).length, 1, replies.join(' | '));
     assert.equal(replies.slice(-2).filter((t) => /ตอบไปแล้ว/.test(t)).length, 1);
     assert.equal(pushesTo(user(3)).filter((c) => /ยืนยันนัดแล้ว|ไม่สะดวก/.test(c.body.messages[0].text)).length, 1);
+  });
+
+  test('approval branch always notifies; customer cancelling a pending request tells the group', async () => {
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: second.id, mode: 'approval', approval_minutes: 30, notify_staff: false }] })).status, 200);
+    assert.equal((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === second.id).notify_staff, true);
+    await register(user(7), 'จี');
+    await toConfirm(user(7), second.id, 0, '12:00');
+    await say(postback(user(7), 'a=confirm'));
+    const id = (await db.query("SELECT a.id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1", [user(7)])).rows[0].id;
+    assert.match((await say(postback(user(7), `a=cancel&id=${id}`))).text, /ยกเลิกนัด/);
+    assert.equal(groupPush('Cstaff2', new RegExp(`ยกเลิกนัด\n#${id} `)).length, 1);
+  });
+
+  test('one customer holds at most 2 open bookings', async () => {
+    await register(user(6), 'เอฟ');
+    for (const t of ['10:00', '10:30']) {
+      await toConfirm(user(6), second.id, 0, t);
+      assert.match((await say(postback(user(6), 'a=confirm'))).text, /ส่งคำขอแล้ว/);
+    }
+    await toConfirm(user(6), second.id, 0, '11:30');
+    assert.match((await say(postback(user(6), 'a=confirm'))).text, /ครบ 2 นัด/);
+    const n = (await db.query("SELECT count(*)::int n FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1", [user(6)])).rows[0].n;
+    assert.equal(n, 2);
+  });
+
+  test('staff picked per branch: only they are offered and booked there', async () => {
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [staff[1].id] }] })).status, 200);
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [999999] }] })).status, 400);
+    assert.deepEqual((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === mainLoc.id).staff_ids, [staff[1].id]);
+    await say(postback(user(7), 'a=book'));
+    await say(postback(user(7), `a=loc&id=${mainLoc.id}`));
+    const picker = await say(postback(user(7), `a=svc&id=${svc.id}`));
+    assert.deepEqual(qrData(picker), ['a=staff&id=0', `a=staff&id=${staff[1].id}`]);
+    assert.match((await say(postback(user(7), `a=staff&id=${staff[0].id}`))).text, /เริ่มใหม่/); // not offered here
+    await toConfirm(user(7), mainLoc.id, 0, '19:00');
+    await say(postback(user(7), 'a=confirm'));
+    const a = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='confirmed'", [user(7)])).rows[0];
+    assert.equal(a.staff_user_id, staff[1].id);
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [] }] });
   });
 
   test('per-branch toggle off: direct booking posts nothing to the group', async () => {

@@ -6,13 +6,12 @@
 // index.js wires it once: crm.init(deps); app.use('/api', crm.router) after the
 // auth gate; crm.tick() on the scheduler. line-hooks.js forwards webhook events.
 import express from 'express';
-import { randomUUID } from 'node:crypto';
 import { createLineClient, retryKeyFor } from './adapters/line.js';
 import { businessClock } from './line-attendance.js';
 import {
   freeSlots, inHorizon, validDate, pointsFor, normalizePhone, cleanName, parseDecision,
   pb, quick, MENU, datePicker, consentAsk, apptLine, when, STATUS_TH, requestMessage,
-  CANCEL_BEFORE_MIN, REMIND_BEFORE_MIN, CHAT_STATE_TTL_MIN,
+  CANCEL_BEFORE_MIN, REMIND_BEFORE_MIN, CHAT_STATE_TTL_MIN, MAX_OPEN_PER_MEMBER,
 } from './crm-logic.js';
 
 let d = null; // { pool, q, audit, lineConfig, storeFeatures, storeLocations }
@@ -30,14 +29,21 @@ async function bahtPerPoint(storeId) {
 async function bookableLocations(storeId) {
   return (await q(
     `SELECT l.*, COALESCE(lb.mode,'direct') AS mode, COALESCE(lb.approval_minutes,30) AS approval_minutes,
-            COALESCE(lb.notify_staff,true) AS notify_staff
+            (COALESCE(lb.mode,'direct')='approval' OR COALESCE(lb.notify_staff,true)) AS notify_staff
        FROM location l LEFT JOIN location_booking lb ON lb.location_id = l.id
       WHERE l.store_id=$1 AND l.active ORDER BY l.is_default DESC, l.id`, [storeId])).rows;
 }
-// ponytail: every active staff is bookable at every location until staff
-// schedules (plan step 2) say who works where on which day.
-async function bookableStaff(storeId) {
-  return (await q("SELECT id, name FROM app_user WHERE store_id=$1 AND role='staff' AND active ORDER BY id", [storeId])).rows;
+// Staff bookable at a location: the owner's staff_location picks for that
+// branch; a branch with no picks = every active staff (so a new store works).
+// ponytail: no per-day schedule yet (plan step 2) — a picked staff is bookable
+// every open day of that branch.
+async function bookableStaff(storeId, locationId) {
+  return (await q(
+    `SELECT u.id, u.name FROM app_user u
+      WHERE u.store_id=$1 AND u.role='staff' AND u.active
+        AND (NOT EXISTS (SELECT 1 FROM staff_location sl WHERE sl.location_id=$2)
+             OR EXISTS (SELECT 1 FROM staff_location sl WHERE sl.location_id=$2 AND sl.user_id=u.id))
+      ORDER BY u.id`, [storeId, locationId ?? null])).rows;
 }
 async function bookableServices(storeId) {
   return (await q(
@@ -93,9 +99,15 @@ async function book(storeId, memberId, s, source = 'line') {
     await tx("SELECT pg_advisory_xact_lock(hashtext('appointment'), $1)", [storeId]);
     const loc = (await bookableLocations(storeId)).find((l) => l.id === s.location_id);
     const svc = (await tx('SELECT id, duration_min FROM service WHERE id=$1 AND store_id=$2 AND active', [s.service_id, storeId])).rows[0];
-    const staff = (await bookableStaff(storeId)).map((u) => u.id);
+    const staff = (await bookableStaff(storeId, s.location_id)).map((u) => u.id);
     const staffIds = s.staff_id ? staff.filter((id) => id === s.staff_id) : staff;
     if (!loc || !svc) { await tx('ROLLBACK'); return { ok: false, reason: 'gone' }; }
+    // Under the same lock, so two quick confirms cannot both pass the cap.
+    if (memberId) {
+      const open = (await tx(`SELECT count(*)::int n FROM appointment a WHERE a.store_id=$1 AND a.member_id=$2 AND ${HOLDS} AND a.ends_at > now()`,
+        [storeId, memberId])).rows[0].n;
+      if (open >= MAX_OPEN_PER_MEMBER) { await tx('ROLLBACK'); return { ok: false, reason: 'limit' }; }
+    }
     const slot = freeSlots({ loc, date: s.date, durationMin: svc.duration_min, staffIds, busy: await busyFor(storeId, s.date, tx) })
       .find((x) => x.time === s.time);
     if (!slot) { await tx('ROLLBACK'); return { ok: false, reason: 'taken' }; }
@@ -118,24 +130,53 @@ async function book(storeId, memberId, s, source = 'line') {
 // ---- one-shot decision (staff group via owo bot, or iPad) ----
 // The single conditional UPDATE is the guard: only a still-pending, unexpired
 // request changes, exactly once; a second / late press gets a reason.
-export async function decideAppointment({ storeId, appointmentId, decision, staffUserId }) {
+// Taken under the same per-store lock as book(), so a confirm right at
+// expires_at cannot interleave with a new booking of the freed slot.
+// locationId (staff group bound to a branch) limits which requests it may decide.
+export async function decideAppointment({ storeId, appointmentId, decision, staffUserId, locationId = null }) {
   if (!['confirm', 'reject'].includes(decision)) return { ok: false, reason: 'bad_decision' };
   const status = decision === 'confirm' ? 'confirmed' : 'rejected';
-  const row = (await q(
-    `UPDATE appointment SET status=$3, decided_by=$4, decided_at=now()
-      WHERE id=$1 AND store_id=$2 AND status='pending' AND expires_at > now() RETURNING id`,
-    [appointmentId, storeId, status, staffUserId || null])).rows[0];
+  const client = await d.pool.connect();
+  const tx = (t, p) => client.query(t, p);
+  let row;
+  try {
+    await tx('BEGIN');
+    await tx("SELECT pg_advisory_xact_lock(hashtext('appointment'), $1)", [storeId]);
+    row = (await tx(
+      `UPDATE appointment SET status=$3, decided_by=$4, decided_at=now()
+        WHERE id=$1 AND store_id=$2 AND status='pending' AND expires_at > now()
+          AND ($5::int IS NULL OR location_id=$5) RETURNING id`,
+      [appointmentId, storeId, status, staffUserId || null, locationId])).rows[0];
+    await tx('COMMIT');
+  } catch (e) { await tx('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
   if (!row) {
     const cur = await apptView(storeId, appointmentId);
-    if (!cur) return { ok: false, reason: 'not_found' };
+    if (!cur || (locationId != null && cur.location_id !== locationId)) return { ok: false, reason: 'not_found' };
     return { ok: false, reason: cur.status === 'pending' || cur.status === 'expired' ? 'expired' : 'already_decided', appointment: cur };
   }
   await d.audit(staffUserId || null, storeId, `appointment_${status}`, 'appointment', appointmentId, null);
-  const appt = await apptView(storeId, appointmentId);
-  await pushCustomer(storeId, appt,
-    status === 'confirmed' ? `✅ ร้านยืนยันนัดแล้ว\n${apptLine(appt)}` : `ร้านไม่สะดวกรับนัดนี้ ขออภัย 🙏\n${apptLine(appt)}\nลองเลือกเวลาอื่นได้`,
-    `appt:${appointmentId}:${status}`);
-  return { ok: true, appointment: appt };
+  await notifyOutcome(storeId, appointmentId);
+  return { ok: true, appointment: await apptView(storeId, appointmentId) };
+}
+
+// Tell the customer an approval outcome (confirmed / rejected / expired) once.
+// notified_status is claimed before the push and released if it fails, so the
+// tick retries; the LINE retry key drops a duplicate if the first push landed.
+const OUTCOME_TEXT = {
+  confirmed: (a) => `✅ ร้านยืนยันนัดแล้ว\n${apptLine(a)}`,
+  rejected: (a) => `ร้านไม่สะดวกรับนัดนี้ ขออภัย 🙏\n${apptLine(a)}\nลองเลือกเวลาอื่นได้`,
+  expired: (a) => `ร้านยังไม่ยืนยันนัดนี้ (หมดเวลารอ) ขออภัย 🙏\n${apptLine(a)}\nจองเวลาอื่นได้เลย`,
+};
+async function notifyOutcome(storeId, id) {
+  const claimed = (await q(
+    `UPDATE appointment SET notified_status=status
+      WHERE id=$1 AND store_id=$2 AND status IN ('confirmed','rejected','expired') AND decided_at IS NOT NULL
+        AND notified_status IS DISTINCT FROM status RETURNING status, notified_status`,
+    [id, storeId])).rows[0];
+  if (!claimed) return;
+  const appt = await apptView(storeId, id);
+  if (!(await pushCustomer(storeId, appt, OUTCOME_TEXT[appt.status](appt), `appt:${id}:${appt.status}`)))
+    await q('UPDATE appointment SET notified_status=NULL WHERE id=$1 AND notified_status=$2', [id, appt.status]);
 }
 
 // ---- chat state per LINE user (expires) ----
@@ -171,7 +212,7 @@ async function askService(ctx, st) {
 }
 async function askStaff(ctx, st) {
   await setState(ctx.storeId, ctx.userId, st);
-  const staff = await bookableStaff(ctx.storeId);
+  const staff = await bookableStaff(ctx.storeId, st.data.location_id);
   return ctx.reply(quick('เลือกช่าง', [pb('ช่างคนไหนก็ได้', 'a=staff&id=0', 'ช่างคนไหนก็ได้'), ...staff.map((u) => pb(u.name, `a=staff&id=${u.id}`, u.name))]));
 }
 async function askDate(ctx, st, prefix = '') {
@@ -184,7 +225,7 @@ async function askTime(ctx, st, from = '') {
   const loc = (await bookableLocations(storeId)).find((l) => l.id === st.data.location_id);
   const svc = (await bookableServices(storeId)).find((s) => s.id === st.data.service_id);
   if (!loc || !svc) return restart(ctx);
-  const staff = (await bookableStaff(storeId)).map((u) => u.id);
+  const staff = (await bookableStaff(storeId, st.data.location_id)).map((u) => u.id);
   const staffIds = st.data.staff_id ? staff.filter((id) => id === st.data.staff_id) : staff;
   const slots = freeSlots({ loc, date: st.data.date, durationMin: svc.duration_min, staffIds, busy: await busyFor(storeId, st.data.date) });
   if (!slots.length) return askDate(ctx, st, `วันที่ ${st.data.date} ไม่มีช่องว่าง เลือกวันอื่น — `);
@@ -203,7 +244,7 @@ async function askConfirm(ctx, st) {
   const { storeId } = ctx;
   const loc = (await bookableLocations(storeId)).find((l) => l.id === st.data.location_id);
   const svc = (await bookableServices(storeId)).find((s) => s.id === st.data.service_id);
-  const staff = st.data.staff_id ? (await bookableStaff(storeId)).find((u) => u.id === st.data.staff_id) : null;
+  const staff = st.data.staff_id ? (await bookableStaff(storeId, st.data.location_id)).find((u) => u.id === st.data.staff_id) : null;
   if (!loc || !svc) return restart(ctx);
   await setState(storeId, ctx.userId, st);
   const note = loc.mode === 'approval' ? `\n(สาขานี้ร้านต้องยืนยันก่อน ภายใน ${loc.approval_minutes} นาที)` : '';
@@ -348,7 +389,7 @@ export async function handleCustomerEvent(ctx, ev) {
     case 'staff': {
       if (st.step !== 'book' || !st.data.service_id) return restart(ctx);
       const id = Number(p.get('id'));
-      if (id && !(await bookableStaff(ctx.storeId)).some((u) => u.id === id)) return restart(ctx);
+      if (id && !(await bookableStaff(ctx.storeId, st.data.location_id)).some((u) => u.id === id)) return restart(ctx);
       st.data.staff_id = id || null;
       return askDate(ctx, st);
     }
@@ -371,6 +412,10 @@ export async function handleCustomerEvent(ctx, ev) {
     case 'confirm': {
       if (st.step !== 'book' || !st.data.time) return restart(ctx);
       const r = await book(ctx.storeId, memberId, st.data);
+      if (r.reason === 'limit') {
+        await setState(ctx.storeId, ctx.userId, {});
+        return ctx.reply(quick(`มีนัดที่ยังไม่ถึงครบ ${MAX_OPEN_PER_MEMBER} นัดแล้ว ยกเลิกนัดเดิมใน "นัดของฉัน" ก่อนจองเพิ่ม`, MENU));
+      }
       if (!r.ok) { delete st.data.time; return askTime(ctx, st); } // slot just taken → fresh choices
       await setState(ctx.storeId, ctx.userId, {});
       if (r.approval) {
@@ -418,7 +463,7 @@ export async function handleStaffGroupEvent(ctx, ev) {
   const cmd = parseDecision(ev.message.text);
   if (!cmd) return false;
   if (!ctx.staffUser) { await ctx.reply({ type: 'text', text: 'ยังไม่ได้ผูก LINE กับพนักงาน — ให้เจ้าของร้านผูกก่อน' }); return true; }
-  const r = await decideAppointment({ storeId: ctx.storeId, appointmentId: cmd.id, decision: cmd.decision, staffUserId: ctx.staffUser.id });
+  const r = await decideAppointment({ storeId: ctx.storeId, appointmentId: cmd.id, decision: cmd.decision, staffUserId: ctx.staffUser.id, locationId: ctx.locationId ?? null });
   const msg = r.ok
     ? `${cmd.decision === 'confirm' ? '✅ ยืนยัน' : '❌ ปฏิเสธ'} #${cmd.id} โดย ${ctx.staffUser.name} — แจ้งลูกค้าแล้ว`
     : { not_found: `ไม่พบคำขอ #${cmd.id}`, expired: `#${cmd.id} หมดเวลาแล้ว ลูกค้าได้รับแจ้งว่ายังไม่ยืนยัน`, already_decided: `#${cmd.id} ตอบไปแล้ว (${STATUS_TH[r.appointment?.status] || ''})` }[r.reason] || 'ทำรายการไม่ได้';
@@ -435,11 +480,16 @@ export async function tick() {
     const expired = (await q(
       `UPDATE appointment SET status='expired', decided_at=now()
         WHERE status='pending' AND expires_at <= now() RETURNING id, store_id`)).rows;
-    for (const e of expired) {
-      const appt = await apptView(e.store_id, e.id);
-      await d.audit(null, e.store_id, 'appointment_expired', 'appointment', e.id, null);
-      await pushCustomer(e.store_id, appt, `ร้านยังไม่ยืนยันนัดนี้ (หมดเวลารอ) ขออภัย 🙏\n${apptLine(appt)}\nจองเวลาอื่นได้เลย`, `appt:${e.id}:expired`);
-    }
+    for (const e of expired) await d.audit(null, e.store_id, 'appointment_expired', 'appointment', e.id, null);
+    // Outcomes the customer has not been told yet (new expiries + failed pushes).
+    // ponytail: retried every tick for 1 h after the decision, then given up
+    // (customer blocked the OA / quota spent); "นัดของฉัน" still shows it.
+    const untold = (await q(
+      `SELECT id, store_id FROM appointment
+        WHERE status IN ('confirmed','rejected','expired') AND decided_at IS NOT NULL
+          AND notified_status IS DISTINCT FROM status AND member_id IS NOT NULL
+          AND decided_at > now() - interval '1 hour' ORDER BY id LIMIT 50`)).rows;
+    for (const u of untold) await notifyOutcome(u.store_id, u.id);
     // Remind once, only bookings made before the reminder window opened.
     const due = (await q(
       `UPDATE appointment a SET reminded_at=now()
@@ -497,31 +547,57 @@ router.post('/appointments/:id/cancel', async (req, res) => {
 });
 
 router.get('/booking/settings', owner, async (req, res) => {
+  const storeId = req.user.storeId;
+  const [locs, staff, picks] = await Promise.all([
+    bookableLocations(storeId),
+    q("SELECT id, name FROM app_user WHERE store_id=$1 AND role='staff' AND active ORDER BY id", [storeId]).then((r) => r.rows),
+    q('SELECT location_id, user_id FROM staff_location WHERE store_id=$1', [storeId]).then((r) => r.rows),
+  ]);
   res.json({
-    baht_per_point: await bahtPerPoint(req.user.storeId),
-    locations: (await bookableLocations(req.user.storeId)).map((l) => ({ location_id: l.id, name: l.name, mode: l.mode, approval_minutes: l.approval_minutes, notify_staff: l.notify_staff })),
+    baht_per_point: await bahtPerPoint(storeId),
+    staff,
+    locations: locs.map((l) => ({
+      location_id: l.id, name: l.name, mode: l.mode, approval_minutes: l.approval_minutes, notify_staff: l.notify_staff,
+      staff_ids: picks.filter((x) => x.location_id === l.id).map((x) => x.user_id), // [] = every active staff
+    })),
   });
 });
 
+// Validates everything first, then writes in one transaction (no half-saved form).
 router.put('/booking/settings', owner, async (req, res) => {
   const b = req.body || {};
   const storeId = req.user.storeId;
-  if (b.baht_per_point !== undefined) {
-    const n = Number(b.baht_per_point);
-    if (!Number.isInteger(n) || n < 1 || n > 100000) return res.status(400).json({ error: 'bad baht_per_point' });
-    await q(`INSERT INTO store_crm (store_id, baht_per_point) VALUES ($1,$2)
-             ON CONFLICT (store_id) DO UPDATE SET baht_per_point=$2, updated_at=now()`, [storeId, n]);
-  }
+  const n = b.baht_per_point === undefined ? null : Number(b.baht_per_point);
+  if (n !== null && (!Number.isInteger(n) || n < 1 || n > 100000)) return res.status(400).json({ error: 'bad baht_per_point' });
+  const staffIds = new Set((await q("SELECT id FROM app_user WHERE store_id=$1 AND role='staff'", [storeId])).rows.map((r) => r.id));
+  const rows = [];
   for (const l of Array.isArray(b.locations) ? b.locations : []) {
     const mins = l.approval_minutes === undefined ? 30 : Number(l.approval_minutes);
     if (!['direct', 'approval'].includes(l.mode) || !Number.isInteger(mins) || mins < 5 || mins > 1440)
       return res.status(400).json({ error: 'bad location mode' });
     const own = (await q('SELECT id FROM location WHERE id=$1 AND store_id=$2', [Number(l.location_id), storeId])).rows[0];
     if (!own) return res.status(404).json({ error: 'location not found' });
-    const notify = l.notify_staff === undefined ? true : !!l.notify_staff;
-    await q(`INSERT INTO location_booking (location_id, store_id, mode, approval_minutes, notify_staff) VALUES ($1,$2,$3,$4,$5)
-             ON CONFLICT (location_id) DO UPDATE SET mode=$3, approval_minutes=$4, notify_staff=$5`, [own.id, storeId, l.mode, mins, notify]);
+    const picks = l.staff_ids === undefined ? undefined : (Array.isArray(l.staff_ids) ? [...new Set(l.staff_ids.map(Number))] : null);
+    if (picks === null || (picks && !picks.every((id) => staffIds.has(id)))) return res.status(400).json({ error: 'bad staff_ids' });
+    // Approval mode always notifies the staff group (Tony 2026-12-18).
+    rows.push({ id: own.id, mode: l.mode, mins, notify: l.mode === 'approval' || l.notify_staff === undefined || !!l.notify_staff, picks });
   }
+  const client = await d.pool.connect();
+  const tx = (t, p) => client.query(t, p);
+  try {
+    await tx('BEGIN');
+    if (n !== null) await tx(`INSERT INTO store_crm (store_id, baht_per_point) VALUES ($1,$2)
+             ON CONFLICT (store_id) DO UPDATE SET baht_per_point=$2, updated_at=now()`, [storeId, n]);
+    for (const r of rows) {
+      await tx(`INSERT INTO location_booking (location_id, store_id, mode, approval_minutes, notify_staff) VALUES ($1,$2,$3,$4,$5)
+               ON CONFLICT (location_id) DO UPDATE SET mode=$3, approval_minutes=$4, notify_staff=$5`, [r.id, storeId, r.mode, r.mins, r.notify]);
+      if (r.picks) {
+        await tx('DELETE FROM staff_location WHERE location_id=$1', [r.id]);
+        if (r.picks.length) await tx('INSERT INTO staff_location (store_id, user_id, location_id) SELECT $1, u, $2 FROM unnest($3::int[]) u', [storeId, r.id, r.picks]);
+      }
+    }
+    await tx('COMMIT');
+  } catch (e) { await tx('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
   await d.audit(req.user.id, storeId, 'booking_settings_update', 'store_crm', storeId, b);
   res.json({ ok: true });
 });
@@ -566,18 +642,36 @@ router.post('/crm/push', owner, async (req, res) => {
       WHERE cl.store_id=$1 AND cl.member_id IS NOT NULL
         AND (SELECT granted FROM marketing_consent mc WHERE mc.member_id=cl.member_id ORDER BY mc.id DESC LIMIT 1) IS TRUE
         ${filter}`, params)).rows.map((r) => r.line_user_id);
-  if (b.dry_run || !to.length) return res.json({ recipients: to.length, sent: 0 });
+  if (b.dry_run) return res.json({ recipients: to.length, sent: 0 });
+  // Idempotent send: the client makes one key per composed message; a double
+  // click, client retry or a retry after a failed batch never re-sends to
+  // anyone already claimed under that key (crm_push_recipient PK).
+  const key = typeof b.idempotency_key === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(b.idempotency_key) ? b.idempotency_key : null;
+  if (!key) return res.status(400).json({ error: 'idempotency_key required' });
+  if (!to.length) return res.json({ recipients: 0, sent: 0 });
   const cfg = await d.lineConfig(storeId);
   if (!cfg?.token) return res.status(409).json({ error: 'line_not_configured' });
   const client = createLineClient({ accessToken: cfg.token });
-  const campaign = randomUUID();
-  let sent = 0;
-  for (let i = 0; i < to.length; i += 500) {
-    const chunk = to.slice(i, i + 500);
-    await client.multicast(chunk, [{ type: 'text', text }], retryKeyFor(`promo:${campaign}:${i}`));
-    sent += chunk.length;
+  let sent = 0; let failed = null;
+  for (let i = 0; i < to.length && !failed; i += 500) {
+    // Claim first: a concurrent duplicate request claims nobody and sends nothing.
+    const chunk = (await q(
+      `INSERT INTO crm_push_recipient (store_id, idem_key, line_user_id)
+       SELECT $1, $2, u FROM unnest($3::text[]) u ON CONFLICT DO NOTHING RETURNING line_user_id`,
+      [storeId, key, to.slice(i, i + 500)])).rows.map((r) => r.line_user_id).sort();
+    if (!chunk.length) continue;
+    try {
+      await client.multicast(chunk, [{ type: 'text', text }], retryKeyFor(`promo:${storeId}:${key}:${chunk.join(',')}`));
+      sent += chunk.length;
+    } catch (e) {
+      // Release this batch so a retry with the same key sends it; the LINE
+      // retry key (same ids) drops it if the first call did land.
+      await q('DELETE FROM crm_push_recipient WHERE store_id=$1 AND idem_key=$2 AND line_user_id = ANY($3::text[])', [storeId, key, chunk]);
+      failed = e.message;
+    }
   }
-  await d.audit(req.user.id, storeId, 'crm_push', 'store', storeId, { recipients: sent, campaign, service_id: b.service_id ?? null });
+  await d.audit(req.user.id, storeId, 'crm_push', 'store', storeId, { recipients: to.length, sent, idempotency_key: key, service_id: b.service_id ?? null, failed });
+  if (failed) return res.status(502).json({ error: 'line_push_failed', recipients: to.length, sent });
   res.json({ recipients: to.length, sent });
 });
 

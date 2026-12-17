@@ -400,3 +400,38 @@ CREATE TABLE IF NOT EXISTS appointment (
 );
 CREATE INDEX IF NOT EXISTS appointment_store_time ON appointment(store_id, starts_at);
 CREATE INDEX IF NOT EXISTS appointment_pending ON appointment(expires_at) WHERE status='pending';
+
+-- §CRM-1 review round 1 (2026-12-18).
+-- Which outcome (confirmed/rejected/expired) the customer has been told; the
+-- tick retries until it matches status (release-and-retry like reminders).
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notified_status TEXT;
+
+-- Staff who take bookings at a branch (owner picks). No rows for a branch =
+-- every active staff is bookable there.
+CREATE TABLE IF NOT EXISTS staff_location (
+  store_id    INTEGER NOT NULL REFERENCES store(id),
+  user_id     INTEGER NOT NULL REFERENCES app_user(id),
+  location_id INTEGER NOT NULL REFERENCES location(id),
+  PRIMARY KEY (location_id, user_id)
+);
+
+-- Promotion recipients claimed per client idempotency key: a resend with the
+-- same key never reaches someone twice.
+CREATE TABLE IF NOT EXISTS crm_push_recipient (
+  store_id     INTEGER NOT NULL REFERENCES store(id),
+  idem_key     TEXT NOT NULL,
+  line_user_id TEXT NOT NULL,
+  sent_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, idem_key, line_user_id)
+);
+
+-- marketing_consent is append-only in the database, not just in code.
+-- (A PDPA erasure request is a deliberate DBA step: disable this trigger,
+-- delete the member's rows, re-enable.)
+CREATE OR REPLACE FUNCTION marketing_consent_append_only() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'marketing_consent is append-only';
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS marketing_consent_append_only ON marketing_consent;
+CREATE TRIGGER marketing_consent_append_only BEFORE UPDATE OR DELETE ON marketing_consent
+  FOR EACH ROW EXECUTE FUNCTION marketing_consent_append_only();

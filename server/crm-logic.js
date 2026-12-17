@@ -8,6 +8,7 @@ export const LEAD_MIN = 30;          // earliest bookable start = now + 30 min
 export const CANCEL_BEFORE_MIN = 60; // customer may cancel until 1 h before
 export const REMIND_BEFORE_MIN = 120;
 export const CHAT_STATE_TTL_MIN = 30;
+export const MAX_OPEN_PER_MEMBER = 2; // open (upcoming) bookings one customer may hold
 // ponytail: a location whose close time is null ("varies", RM) books until
 // 20:00; make it a per-location field if a shop needs another default.
 export const DEFAULT_CLOSE = '20:00';
