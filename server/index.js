@@ -2608,6 +2608,9 @@ async function staffPushToGroup(groupId, messages, retryKeyName, pushOpts) {
   const g = (await q('SELECT store_id FROM line_staff_group WHERE group_id=$1', [groupId])).rows[0];
   if (!g) throw new Error('staff group not bound');
   const month = businessClock().day.slice(0, 7);
+  const used = await staffPushUsage(month, g.store_id);
+  if (used.recipients >= STAFF_PUSH_LIMIT || used.store_recipients >= STAFF_STORE_PUSH_CAP)
+    throw quotaError('staff push quota exhausted'); // full already: don't even ask LINE for the member count
   let n = 1;
   try { n = Number(await staffBot.groupMemberCount(groupId)) || 1; } catch {}
   const r = await reservePush(g.store_id, month, n);
@@ -2618,8 +2621,10 @@ async function staffPushToGroup(groupId, messages, retryKeyName, pushOpts) {
   let duplicate;
   try {
     ({ duplicate } = await staffBot.push(groupId, messages, retryKeyName ? retryKeyFor(retryKeyName) : undefined, pushOpts));
-  } catch (e) { await refundPush(g.store_id, month, n); throw e; }
-  if (duplicate) { await refundPush(g.store_id, month, n); return { duplicate }; } // counted when first accepted
+  } catch (e) { await refundPush(g.store_id, month, n); throw e; } // not accepted (or unknown: a retry gets 409 and re-counts)
+  // 409 = LINE already accepted this retry key (e.g. the first try timed out
+  // after delivery and was refunded) → this reservation is the one that counts.
+  if (duplicate) return { duplicate };
   if (r.recipients >= 0.8 * STAFF_PUSH_LIMIT && r.recipients - n < 0.8 * STAFF_PUSH_LIMIT)
     console.warn(`[line staff quota] ${month} at ${r.recipients}/${STAFF_PUSH_LIMIT} recipients (80%+)`);
   return { duplicate: false, recipients: n };
@@ -2728,10 +2733,17 @@ async function handleStaffEvent(ev) {
         const cur = (await query('SELECT store_id FROM line_staff_group WHERE group_id=$1 FOR UPDATE', [src.groupId])).rows[0];
         if (cur && cur.store_id !== row.store_id)
           throw Object.assign(new Error('group bound elsewhere'), { bindReply: 'กลุ่มนี้ผูกกับร้านอื่นอยู่ — ให้เจ้าของร้านเดิมยกเลิกผูกก่อน' });
-        await query(
+        // FOR UPDATE finds nothing when two shops bind an unbound group at the
+        // same time; the conflict update below only applies to the same store,
+        // so the loser gets 0 rows and is refused.
+        const bound = await query(
           `INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,$2,$3)
-           ON CONFLICT (group_id) DO UPDATE SET location_id=$3, bound_at=now()`,
+           ON CONFLICT (group_id) DO UPDATE SET location_id=EXCLUDED.location_id, bound_at=now()
+            WHERE line_staff_group.store_id = EXCLUDED.store_id
+           RETURNING group_id`,
           [src.groupId, row.store_id, row.location_id]);
+        if (!bound.rowCount)
+          throw Object.assign(new Error('group bound elsewhere'), { bindReply: 'กลุ่มนี้ผูกกับร้านอื่นอยู่ — ให้เจ้าของร้านเดิมยกเลิกผูกก่อน' });
       });
     } catch (e) {
       if (e.bindReply) return reply(e.bindReply);
@@ -2943,17 +2955,23 @@ app.put('/api/locations/:id', requireOwner, async (req, res) => {
   const v = locationInput(req.body || {}, cur);
   if (!v) return res.status(400).json({ error: 'invalid location' });
   if (cur.is_default && !v.active) return res.status(400).json({ error: 'default location cannot be deactivated' });
-  if (cur.active && !v.active) {
-    const gone = await q('DELETE FROM line_staff_group WHERE store_id=$1 AND location_id=$2 RETURNING group_id', [req.user.storeId, cur.id]);
-    for (const g of gone.rows)
-      await audit(req.user.id, req.user.storeId, 'line_group_unbind', 'line_staff_group', g.group_id, { reason: 'location_deactivated' });
-  }
-  const row = (await q(
-    `UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6
-      WHERE id=$1 AND store_id=$2 RETURNING *`,
-    [cur.id, req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active])).rows[0];
-  await audit(req.user.id, req.user.storeId, 'location_update', 'location', row.id, v);
-  res.json(row);
+  const client = await pool.connect();
+  const query = (t, p) => client.query(t, p);
+  try {
+    await query('BEGIN');
+    if (cur.active && !v.active) {
+      const gone = await query('DELETE FROM line_staff_group WHERE store_id=$1 AND location_id=$2 RETURNING group_id', [req.user.storeId, cur.id]);
+      for (const g of gone.rows)
+        await audit(req.user.id, req.user.storeId, 'line_group_unbind', 'line_staff_group', g.group_id, { reason: 'location_deactivated' }, query);
+    }
+    const row = (await query(
+      `UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6
+        WHERE id=$1 AND store_id=$2 RETURNING *`,
+      [cur.id, req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active])).rows[0];
+    await audit(req.user.id, req.user.storeId, 'location_update', 'location', row.id, v, query);
+    await query('COMMIT');
+    res.json(row);
+  } catch (e) { await query('ROLLBACK'); throw e; } finally { client.release(); }
 });
 
 // ---- owner platform settings: features, staff bot groups/links, customer OA ----

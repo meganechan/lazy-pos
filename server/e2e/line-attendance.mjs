@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { createHmac, randomBytes } from 'node:crypto';
 import { startServer } from './harness.mjs';
 import { businessClock } from '../line-attendance.js';
+import { retryKeyFor } from '../adapters/line.js';
 
 const STAFF_SECRET = 'staff-bot-secret';
 const SHOP_SECRET = 'shop-oa-secret-do-not-leak';
@@ -181,6 +182,41 @@ test('per-store cap refuses before the shared quota does', async () => {
   const quota = (await h.request('/api/platform')).body.staff_bot.quota;
   assert.equal(quota.store_recipients, 149); assert.equal(quota.store_limit, 150);
   await h.request(`/api/platform/line/groups/${G3}`, undefined, 'DELETE');
+});
+
+test('409 (retry key already accepted) is counted, not refunded', async () => {
+  await h.db.query('UPDATE line_push_usage_store SET recipients = 3 WHERE store_id=1');
+  await h.db.query('UPDATE line_push_usage SET recipients = 3');
+  const G4 = 'C' + 'd'.repeat(32);
+  // as if an earlier try was delivered but timed out (and was refunded)
+  acceptedRetryKeys.add(retryKeyFor(`attendance:${G4}:${businessClock().day}`));
+  const code = (await h.request('/api/platform/line/bind-code', { kind: 'group' })).body;
+  assert.match(await say(code.command, { group: G4 }), /ผูกกลุ่มนี้/);
+  assert.ok(await until(() => calls.some((c) => c.path === '/v2/bot/message/push' && c.body.to === G4)));
+  await new Promise((r) => setTimeout(r, 400));
+  const quota = (await h.request('/api/platform')).body.staff_bot.quota;
+  assert.equal(quota.recipients, 6); assert.equal(quota.store_recipients, 6);
+  await h.request(`/api/platform/line/groups/${G4}`, undefined, 'DELETE');
+});
+
+test('two shops binding the same unbound group at once: exactly one wins', async () => {
+  const thief = (await h.db.query("INSERT INTO store(name, code) VALUES ('racer','RACER1') RETURNING id")).rows[0].id;
+  for (let i = 0; i < 6; i++) {
+    const g = 'Crace' + i;
+    const mine = (await h.request('/api/platform/line/bind-code', { kind: 'group' })).body.code;
+    const theirs = 'RACE' + 'ABCDEFGH'[i] + 'AAA';
+    await h.db.query("INSERT INTO line_bind_code (code, store_id, kind, expires_at) VALUES ($1,$2,'group', now() + interval '10 minutes')", [theirs, thief]);
+    const n = replies().length;
+    await Promise.all([webhook('/line/staff/webhook', [text('ผูกกลุ่ม ' + mine, { group: g })]), webhook('/line/staff/webhook', [text('ผูกกลุ่ม ' + theirs, { group: g })])]);
+    const got = replies().slice(n).map((r) => r.body.messages[0].text);
+    assert.equal(got.filter((t) => /ผูกกลุ่มนี้เป็นกลุ่มช่างแล้ว/.test(t)).length, 1, got.join(' | '));
+    assert.equal(got.filter((t) => /ผูกกับร้านอื่น/.test(t)).length, 1, got.join(' | '));
+    const owner = (await h.db.query('SELECT store_id FROM line_staff_group WHERE group_id=$1', [g])).rows;
+    assert.equal(owner.length, 1);
+    const loserCode = owner[0].store_id === 1 ? theirs : mine;
+    assert.equal((await h.db.query('SELECT used_at FROM line_bind_code WHERE code=$1', [loserCode])).rows[0].used_at, null);
+    await h.db.query('DELETE FROM line_staff_group WHERE group_id=$1', [g]);
+  }
 });
 
 test('branch-bound group checks into its branch without asking', async () => {
