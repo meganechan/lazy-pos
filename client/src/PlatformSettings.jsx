@@ -9,7 +9,7 @@ const FEATURE_LABELS = {
   appointments: 'นัดหมาย / ตารางช่าง',
   line_booking: 'ลูกค้าจองผ่าน LINE + CRM',
   ai_call: 'AI รับสายจองคิว',
-  line_notify: 'แจ้งเตือน LINE + สรุปยอดสิ้นวัน',
+  line_notify: 'แจ้งเตือนในกลุ่มช่าง (LINE)',
 }
 const row = { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }
 // same pattern as the add-on checkboxes in App.jsx (global input/label are block, 100% wide)
@@ -110,14 +110,10 @@ export default function PlatformSettings({ flash }) {
         ))}
         {p.features.line_notify && (
           <div style={{ marginLeft: 26 }}>
-            <div className="meta">สรุปยอดส่งในกลุ่มช่างตอนคนสุดท้ายออกงาน หรือพิมพ์ "สรุปยอด"</div>
             <label style={checkLabel}>
-              <input type="checkbox" style={checkInput} checked={p.notify.summary_revenue} onChange={() => setNotify('summary_revenue')} /> แสดงยอดเงินในสรุป
+              <input type="checkbox" style={checkInput} checked={p.notify.new_ticket} onChange={() => setNotify('new_ticket')} /> แจ้งคิวใหม่ทุกบิลในกลุ่มช่าง
             </label>
-            <label style={checkLabel}>
-              <input type="checkbox" style={checkInput} checked={p.notify.new_ticket} onChange={() => setNotify('new_ticket')} /> แจ้งคิวใหม่ทุกบิลในกลุ่ม
-            </label>
-            <div className="meta">แจ้งคิวใหม่กินโควต้าข้อความ: 1 บิล = จำนวนคนในกลุ่ม</div>
+            <div className="meta">กินโควต้าข้อความ: 1 บิล = จำนวนคนในกลุ่ม (ร้านละไม่เกิน {p.staff_bot.quota.store_limit}/เดือน)</div>
           </div>
         )}
       </div>
@@ -171,7 +167,10 @@ export default function PlatformSettings({ flash }) {
             </div>
           ))}
         </div>
-        <div className="meta" style={sep}>โควต้าข้อความบอท (ใช้ร่วมทุกร้าน) เดือน {quota.month}: <span className="tnum">{quota.recipients}/{quota.limit}</span></div>
+        <div className="meta" style={sep}>
+          โควต้าข้อความบอท เดือน {quota.month}: ร้านนี้ <span className="tnum">{quota.store_recipients}/{quota.store_limit}</span> · ทั้งระบบ <span className="tnum">{quota.recipients}/{quota.limit}</span>
+          <br />นับต่อคนในกลุ่ม (ส่ง 1 ครั้ง กลุ่ม 4 คน = 4) · ตอบกลับไม่กินโควต้า
+        </div>
       </div>
     </>
   )

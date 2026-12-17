@@ -263,6 +263,22 @@ INSERT INTO location (store_id, name, is_default)
   ON CONFLICT DO NOTHING;
 ALTER TABLE ticket     ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
+-- Any insert without a branch (iPad check-out with no check-in, old pods during
+-- a rolling deploy, raw SQL) lands in the store's default branch. Created
+-- before the backfill so no row slips between the two.
+CREATE OR REPLACE FUNCTION fill_default_location() RETURNS trigger AS $$
+BEGIN
+  IF NEW.location_id IS NULL THEN
+    SELECT id INTO NEW.location_id FROM location WHERE store_id = NEW.store_id AND is_default;
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS ticket_default_location ON ticket;
+CREATE TRIGGER ticket_default_location BEFORE INSERT ON ticket
+  FOR EACH ROW EXECUTE FUNCTION fill_default_location();
+DROP TRIGGER IF EXISTS attendance_default_location ON attendance;
+CREATE TRIGGER attendance_default_location BEFORE INSERT ON attendance
+  FOR EACH ROW EXECUTE FUNCTION fill_default_location();
 UPDATE ticket t SET location_id = l.id FROM location l
  WHERE t.location_id IS NULL AND l.store_id = t.store_id AND l.is_default;
 UPDATE attendance a SET location_id = l.id FROM location l
@@ -327,14 +343,22 @@ CREATE TABLE IF NOT EXISTS line_push_usage (
   pushes     INTEGER NOT NULL DEFAULT 0
 );
 
--- §LINE-5 Staff group notifications. Options per store under the line_notify
--- feature: {"new_ticket": false, "summary_revenue": true}.
-ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS notify JSONB NOT NULL DEFAULT '{}';
--- One end-of-day summary per staff group per business day: sent with the reply
--- to the last check-out (free), else pushed at the auto check-out time.
-CREATE TABLE IF NOT EXISTS line_daily_summary (
-  group_id TEXT NOT NULL,
-  day      DATE NOT NULL,
-  sent_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (group_id, day)
+-- Staff bot webhook events already handled (LINE redelivers on timeouts), so a
+-- redelivered "เข้างาน" can never reopen a row closed since. Pruned after 2 days.
+CREATE TABLE IF NOT EXISTS line_event_seen (
+  event_id TEXT PRIMARY KEY,
+  seen_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Per-store share of the owo quota (LINE_STAFF_STORE_PUSH_CAP), so one shop
+-- cannot spend the whole month for everyone.
+CREATE TABLE IF NOT EXISTS line_push_usage_store (
+  store_id   INTEGER NOT NULL REFERENCES store(id),
+  month      TEXT NOT NULL,
+  recipients INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (store_id, month)
+);
+
+-- §LINE-5 New-bill notice to the staff group, opt-in per store under the
+-- line_notify feature: {"new_ticket": false}.
+ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS notify JSONB NOT NULL DEFAULT '{}';

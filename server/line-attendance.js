@@ -48,7 +48,6 @@ export function parseCommand(text) {
   let m;
   if ((m = t.match(/^เข้างาน(?: (.+))?$/))) return { kind: 'in', place: m[1] || '' };
   if (/^ออกงาน$/.test(t)) return { kind: 'out' };
-  if (/^สรุปยอด$/.test(t)) return { kind: 'summary' };
   if ((m = t.match(/^ผูกกลุ่ม ([A-Za-z2-9]{8})$/))) return { kind: 'bind_group', code: m[1].toUpperCase() };
   if ((m = t.match(/^ผูกพนักงาน ([A-Za-z2-9]{8})$/))) return { kind: 'bind_staff', code: m[1].toUpperCase() };
   return null;
@@ -61,7 +60,8 @@ export function pickLocation(place, locations, clock) {
   if (place) return { loc: active.find((l) => l.name === place) || null, ask: false };
   const openToday = active.filter((l) => hoursToday(l, clock));
   const pool = openToday.length ? openToday : active;
-  return pool.length === 1 ? { loc: pool[0], ask: false } : { loc: null, ask: true, choices: pool };
+  if (pool.length === 1) return { loc: pool[0], ask: false };
+  return pool.length ? { loc: null, ask: true, choices: pool } : { loc: null, ask: false }; // none active: never an empty quick reply
 }
 
 const label20 = (s) => (s.length > 20 ? s.slice(0, 19) + '…' : s);
