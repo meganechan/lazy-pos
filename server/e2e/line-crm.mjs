@@ -27,6 +27,8 @@ const h = await startServer({ env: {
   LINE_API_BASE: `http://127.0.0.1:${fake.address().port}`,
   SETTINGS_ENC_KEY: randomBytes(32).toString('base64'),
   LINE_TICK_MS: '200',
+  LINE_STAFF_CHANNEL_ACCESS_TOKEN: 'owo-staff-token',
+  LINE_STAFF_CHANNEL_SECRET: 'owo-staff-secret',
 } });
 const { request, db, base } = h;
 const put = (path, body) => request(path, body, 'PUT');
@@ -45,6 +47,8 @@ assert.equal((await put(`/api/locations/${mainLoc.id}`, { hours: allWeek })).sta
 const second = (await request('/api/locations', { name: 'สาขารอง', hours: allWeek })).body;
 assert.equal((await put('/api/booking/settings', { baht_per_point: 50, locations: [{ location_id: second.id, mode: 'approval', approval_minutes: 30 }] })).status, 200);
 await request('/api/users', { name: 'ช่างบี', role: 'staff', pin: '4321' });
+// Staff group of the approval branch on the owo bot (bound by the lazy-pos-line flow in real use).
+await db.query('INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,1,$2)', ['Cstaff2', second.id]);
 const staff = (await db.query("SELECT id, name FROM app_user WHERE role='staff' ORDER BY id")).rows;
 assert.ok(staff.length >= 2);
 const svc = (await db.query("SELECT id, duration_min FROM service WHERE store_id=1 AND active AND NOT COALESCE(is_addon,false) ORDER BY id LIMIT 1")).rows[0];
@@ -155,6 +159,11 @@ try {
     assert.match(m.text, /ร้านจะยืนยันภายใน 30 นาที/);
     const a = (await db.query("SELECT id, status, expires_at FROM appointment WHERE location_id=$1", [second.id])).rows[0];
     assert.equal(a.status, 'pending'); assert.ok(a.expires_at > new Date());
+    // Request card went to that branch's staff group through the owo bot, with message actions.
+    const card = calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === 'Cstaff2');
+    assert.equal(card.length, 1);
+    assert.equal(card[0].auth, 'Bearer owo-staff-token');
+    assert.deepEqual(card[0].body.messages[0].template.actions.map((x) => x.text), [`ยืนยัน #${a.id}`, `ปฏิเสธ #${a.id}`]);
     const [c, r] = await Promise.all([request(`/api/appointments/${a.id}/confirm`, {}), request(`/api/appointments/${a.id}/reject`, {})]);
     assert.deepEqual([c.status, r.status].sort(), [200, 409]);
     assert.equal((await request(`/api/appointments/${a.id}/confirm`, {})).status, 409); // late double click

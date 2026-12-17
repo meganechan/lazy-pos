@@ -3,6 +3,7 @@ import { outstandingAmount, cashChange, queueStateLabel } from './checkout.js'
 import { reportRange } from '../../server/business-time.js'
 import { api, baht, getToken, getUser, setAuth, clearAuth } from './api'
 import PlatformSettings from './PlatformSettings.jsx'
+import { Appointments, CrmSettings } from './Crm.jsx'
 
 const N = (v) => Number(v || 0)
 
@@ -365,7 +366,7 @@ export default function App() {
         ) : tab === 'members' ? (
           <Members openMember={openMember} canManage={canManage} ownerPhone={ownerPhone} onNewMember={() => setView({ kind: 'newMember' })} />
         ) : tab === 'queue' ? (
-          <QueueBoard flash={flash} openTicket={openTicket} />
+          <><Appointments flash={flash} /><QueueBoard flash={flash} openTicket={openTicket} /></>
         ) : tab === 'services' ? (
           <Services flash={flash} isOwner={isOwner} canManage={canManage} ownerPhone={ownerPhone} wide={wide} />
         ) : tab === 'users' && isOwner ? (
@@ -3240,6 +3241,7 @@ function Settings({ flash }) {
   return (
     <>
       <PlatformSettings flash={flash} />
+      <CrmSettings flash={flash} />
       <div className="card form-card">
         <h3 style={{ margin: '0 0 8px' }}>ค่าเริ่มต้นทั้งร้าน</h3>
         <div className="meta" style={{ marginBottom: 10 }}>เพดาน/โควต้าที่พนักงานทำได้เองโดยไม่ต้องขออนุมัติเจ้าของ (เจ้าของไม่จำกัด)</div>
