@@ -1,12 +1,10 @@
-// LINE OA Messaging adapter (push quote summary + receive confirm).
-// Mock implementation now — swap for real LINE Messaging API later WITHOUT
-// changing core. Core only depends on the returned interface shape.
-//
-// Real impl (later): POST to LINE Messaging API with
-// `Authorization: Bearer <env.LINE_CHANNEL_ACCESS_TOKEN>` to push messages,
-// and verify inbound webhooks with env.LINE_CHANNEL_SECRET.
+// LINE OA Messaging adapter.
+// - createLineAdapter(env): quote push/confirm — still a demo mock (never sends);
+//   moves to the per-store client with customer LINE booking (plan step 4).
+// - createLineClient / verifyLineSignature (below): the real per-store client,
+//   used by LINE attendance in the staff group.
 
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHmac, timingSafeEqual, createHash } from 'node:crypto';
 
 export function createLineAdapter(env = {}) {
   const token = env.LINE_CHANNEL_ACCESS_TOKEN;
@@ -30,5 +28,60 @@ export function createLineAdapter(env = {}) {
     async confirm({ ticketId } = {}) {
       return { confirmed: true };
     },
+  };
+}
+
+// ---- Real per-store LINE Messaging API client (§LINE-1) ----
+// One client per store: credentials come from that store's store_line row, not
+// env. LINE_API_BASE overrides the host so e2e can point at a fake LINE server.
+
+export const LINE_API_BASE = process.env.LINE_API_BASE || 'https://api.line.me';
+
+// x-line-signature = base64(HMAC-SHA256(channel secret, raw request body)).
+export function verifyLineSignature(secret, rawBody, signature) {
+  if (!secret || !rawBody || typeof signature !== 'string') return false;
+  const expected = createHmac('sha256', secret).update(rawBody).digest();
+  const got = Buffer.from(signature, 'base64');
+  return got.length === expected.length && timingSafeEqual(got, expected);
+}
+
+// Deterministic UUID for X-Line-Retry-Key: re-sending the same logical push
+// (e.g. after a timeout) is accepted once by LINE, then answered 409.
+export function retryKeyFor(name) {
+  const h = createHash('sha256').update(name).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
+  const call = async (method, path, body, headers = {}) => {
+    const r = await fetch(apiBase + path, {
+      method,
+      signal: AbortSignal.timeout(10000),
+      headers: { authorization: `Bearer ${accessToken}`, ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (!r.ok) {
+      const e = new Error(`LINE ${method} ${path} → ${r.status}`);
+      e.status = r.status;
+      throw e;
+    }
+    return r.headers.get('content-type')?.includes('json') ? r.json() : {};
+  };
+  return {
+    reply: (replyToken, messages) => call('POST', '/v2/bot/message/reply', { replyToken, messages }),
+    // Returns { duplicate: true } when LINE already accepted this retry key.
+    async push(to, messages, retryKey) {
+      try {
+        await call('POST', '/v2/bot/message/push', { to, messages }, retryKey ? { 'X-Line-Retry-Key': retryKey } : {});
+        return { duplicate: false };
+      } catch (e) {
+        if (e.status === 409 && retryKey) return { duplicate: true };
+        throw e;
+      }
+    },
+    groupMemberCount: async (groupId) =>
+      (await call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/members/count`)).count,
+    groupMemberProfile: (groupId, userId) =>
+      call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`),
   };
 }

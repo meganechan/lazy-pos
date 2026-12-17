@@ -234,3 +234,125 @@ ALTER TABLE service_image ADD COLUMN IF NOT EXISTS is_menu BOOLEAN DEFAULT false
 -- POST /api/tickets/:id/items. Idempotent ADD COLUMN so deployed DBs migrate.
 -- The bootstrap runner in index.js ALSO runs this ALTER.
 ALTER TABLE service ADD COLUMN IF NOT EXISTS is_addon BOOLEAN DEFAULT false;
+
+-- §LINE-1 Platform features per store: locations (branches), feature toggles,
+-- per-store LINE channel, staff ↔ LINE link, LINE attendance. All idempotent —
+-- bootstrap() runs this file every startup, including against existing prod data.
+--
+-- Hierarchy: store (tenant: members/points/CRM shared) → location (branch:
+-- hours, closed days, tickets, queue, attendance). A future brand/org layer goes
+-- ABOVE store (org table + store.org_id); nothing here keys on anything but
+-- store_id / location_id, so it can be added without reshaping these tables.
+CREATE TABLE IF NOT EXISTS location (
+  id           SERIAL PRIMARY KEY,
+  store_id     INTEGER NOT NULL REFERENCES store(id),
+  name         TEXT NOT NULL,
+  -- weekday (0=Sun..6=Sat, Asia/Bangkok) → {"open":"HH:MM","close":"HH:MM"|null};
+  -- a missing weekday = closed that day.
+  hours        JSONB NOT NULL DEFAULT '{}',
+  closed_dates JSONB NOT NULL DEFAULT '[]',   -- ["YYYY-MM-DD", ...] one-off closures
+  is_default   BOOLEAN NOT NULL DEFAULT FALSE,
+  active       BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS location_one_default ON location(store_id) WHERE is_default;
+-- Every store has exactly one default location (existing data lands there).
+INSERT INTO location (store_id, name, is_default)
+  SELECT s.id, 'สาขาหลัก', TRUE FROM store s
+   WHERE NOT EXISTS (SELECT 1 FROM location l WHERE l.store_id = s.id AND l.is_default)
+  ON CONFLICT DO NOTHING;
+ALTER TABLE ticket     ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
+-- Any insert without a branch (iPad check-out with no check-in, old pods during
+-- a rolling deploy, raw SQL) lands in the store's default branch. Created
+-- before the backfill so no row slips between the two.
+CREATE OR REPLACE FUNCTION fill_default_location() RETURNS trigger AS $$
+BEGIN
+  IF NEW.location_id IS NULL THEN
+    SELECT id INTO NEW.location_id FROM location WHERE store_id = NEW.store_id AND is_default;
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER ticket_default_location BEFORE INSERT ON ticket
+  FOR EACH ROW EXECUTE FUNCTION fill_default_location();
+CREATE OR REPLACE TRIGGER attendance_default_location BEFORE INSERT ON attendance
+  FOR EACH ROW EXECUTE FUNCTION fill_default_location();
+UPDATE ticket t SET location_id = l.id FROM location l
+ WHERE t.location_id IS NULL AND l.store_id = t.store_id AND l.is_default;
+UPDATE attendance a SET location_id = l.id FROM location l
+ WHERE a.location_id IS NULL AND l.store_id = a.store_id AND l.is_default;
+
+-- Feature toggles per store: {"line_attendance":true,"appointments":false,...}.
+ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS features JSONB NOT NULL DEFAULT '{}';
+
+-- Customer side: each shop's own LINE OA (chat + postback CRM). Secret + token
+-- are AES-256-GCM ciphertext (server/secret-box.js, key SETTINGS_ENC_KEY) and
+-- are never returned by the API or written to audit_log.
+CREATE TABLE IF NOT EXISTS store_line (
+  store_id           INTEGER PRIMARY KEY REFERENCES store(id),
+  channel_id         TEXT,
+  channel_secret_enc TEXT,
+  access_token_enc   TEXT,
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Staff side: ONE platform OA (owo, credentials in env) shared by every store.
+-- Its staff groups map to a store (and optionally a branch).
+CREATE TABLE IF NOT EXISTS line_staff_group (
+  group_id    TEXT PRIMARY KEY,
+  store_id    INTEGER NOT NULL REFERENCES store(id),
+  location_id INTEGER REFERENCES location(id),   -- NULL = whole store
+  bound_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS line_staff_group_store ON line_staff_group(store_id);
+
+-- Staff ↔ LINE user under the owo provider (unique per store).
+ALTER TABLE app_user ADD COLUMN IF NOT EXISTS line_user_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS app_user_line_uniq
+  ON app_user(store_id, line_user_id) WHERE line_user_id IS NOT NULL;
+
+-- One-time, expiring codes the owner makes in settings and someone types to
+-- the owo bot: "ผูกกลุ่ม <code>" binds a group, "ผูกพนักงาน <code>" links the
+-- sender to a staff. Typing a shop code can never claim a shop.
+CREATE TABLE IF NOT EXISTS line_bind_code (
+  code        TEXT PRIMARY KEY,
+  store_id    INTEGER NOT NULL REFERENCES store(id),
+  kind        TEXT NOT NULL CHECK (kind IN ('group','staff')),
+  location_id INTEGER REFERENCES location(id),   -- kind=group: bind group to this branch
+  user_id     INTEGER REFERENCES app_user(id),   -- kind=staff: staff to link
+  created_by  INTEGER,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  used_at     TIMESTAMPTZ
+);
+
+-- One morning attendance post per staff group per business day (claimed
+-- before the push so a restart or a second tick never posts twice).
+CREATE TABLE IF NOT EXISTS line_daily_post (
+  group_id  TEXT NOT NULL,
+  day       DATE NOT NULL,
+  posted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, day)
+);
+
+-- Shared owo push quota (counted per recipient, as LINE bills it).
+CREATE TABLE IF NOT EXISTS line_push_usage (
+  month      TEXT PRIMARY KEY,                 -- 'YYYY-MM' business time
+  recipients INTEGER NOT NULL DEFAULT 0,
+  pushes     INTEGER NOT NULL DEFAULT 0
+);
+
+-- Staff bot webhook events already handled (LINE redelivers on timeouts), so a
+-- redelivered "เข้างาน" can never reopen a row closed since. Pruned after 2 days.
+CREATE TABLE IF NOT EXISTS line_event_seen (
+  event_id TEXT PRIMARY KEY,
+  seen_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Per-store share of the owo quota (LINE_STAFF_STORE_PUSH_CAP), so one shop
+-- cannot spend the whole month for everyone.
+CREATE TABLE IF NOT EXISTS line_push_usage_store (
+  store_id   INTEGER NOT NULL REFERENCES store(id),
+  month      TEXT NOT NULL,
+  recipients INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (store_id, month)
+);

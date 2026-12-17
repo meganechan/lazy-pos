@@ -179,6 +179,16 @@ export const api = {
   // §v1.6 owner sales report (read-only aggregates). from/to = YYYY-MM-DD.
   reports: (from, to) => j('/api/reports' + ((from || to) ? `?from=${from || ''}&to=${to || ''}` : '')),
   attendanceToday: () => j('/api/attendance/today'),
+
+  /* ── §LINE-1 platform: locations, features, owo staff bot ── */
+  locations: () => j('/api/locations'),
+  createLocation: (body) => j('/api/locations', { method: 'POST', body: JSON.stringify(body) }),
+  updateLocation: (id, body) => j(`/api/locations/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  platform: () => j('/api/platform'),
+  updateFeatures: (features) => j('/api/platform/features', { method: 'PUT', body: JSON.stringify({ features }) }),
+  lineBindCode: (body) => j('/api/platform/line/bind-code', { method: 'POST', body: JSON.stringify(body) }),
+  unbindLineGroup: (groupId) => j(`/api/platform/line/groups/${encodeURIComponent(groupId)}`, { method: 'DELETE' }),
+  unlinkStaffLine: (userId) => j(`/api/users/${userId}/line`, { method: 'DELETE' }),
   checkIn: (userId) => j('/api/attendance/check-in', { method: 'POST', body: JSON.stringify(userId ? { user_id: userId } : {}) }),
   checkOut: (userId) => j('/api/attendance/check-out', { method: 'POST', body: JSON.stringify(userId ? { user_id: userId } : {}) }),
 
