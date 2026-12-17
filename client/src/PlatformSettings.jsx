@@ -12,6 +12,9 @@ const FEATURE_LABELS = {
   line_notify: 'แจ้งเตือน LINE + สรุปยอดสิ้นวัน',
 }
 const row = { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }
+// same pattern as the add-on checkboxes in App.jsx (global input/label are block, 100% wide)
+const checkLabel = { display: 'flex', alignItems: 'center', gap: 10, margin: '6px 2px', color: 'var(--ink)', fontWeight: 500 }
+const checkInput = { width: 'auto', margin: 0 }
 const sep = { borderTop: '1px solid var(--line, #eee)', paddingTop: 10, marginTop: 10 }
 
 function LocationEditor({ loc, flash, onSaved }) {
@@ -43,8 +46,8 @@ function LocationEditor({ loc, flash, onSaved }) {
         const h = v.hours[String(d)]
         return (
           <div key={d} style={{ ...row, marginBottom: 4 }}>
-            <label style={{ width: 56, margin: 0 }}>
-              <input type="checkbox" checked={!!h} onChange={(e) => setDay(String(d), e.target.checked ? {} : null)} /> {label}
+            <label style={{ ...checkLabel, width: 64, margin: 0 }}>
+              <input type="checkbox" style={checkInput} checked={!!h} onChange={(e) => setDay(String(d), e.target.checked ? {} : null)} /> {label}
             </label>
             {h && <>
               <input type="time" aria-label={`${label} เปิด`} style={{ width: 120 }} value={h.open} onChange={(e) => setDay(String(d), { open: e.target.value })} />
@@ -73,7 +76,7 @@ function LocationEditor({ loc, flash, onSaved }) {
         <input id={`loc-${loc.id}-timeout`} type="number" min="5" max="1440" value={v.approval_timeout_min} onChange={(e) => setV({ ...v, approval_timeout_min: e.target.value })} />
       </>}
       {!loc.is_default && (
-        <label style={{ marginTop: 8 }}><input type="checkbox" checked={v.active} onChange={(e) => setV({ ...v, active: e.target.checked })} /> เปิดใช้สาขานี้</label>
+        <label style={checkLabel}><input type="checkbox" style={checkInput} checked={v.active} onChange={(e) => setV({ ...v, active: e.target.checked })} /> เปิดใช้สาขานี้</label>
       )}
       <div className="btn-row"><button className="btn" disabled={busy} onClick={save}>{busy ? 'กำลังบันทึก…' : 'บันทึกสาขา'}</button></div>
     </div>
@@ -90,8 +93,11 @@ export default function PlatformSettings({ flash }) {
   if (!p) return null
 
   const locName = (id) => (id ? p.locations.find((l) => l.id === id)?.name || '?' : 'ทั้งร้าน')
-  const toggle = (k) => api.updateFeatures({ ...p.features, [k]: !p.features[k] })
-    .then(load).catch((e) => flash('บันทึกไม่สำเร็จ: ' + e.message))
+  const toggle = (k) => {
+    const features = { ...p.features, [k]: !p.features[k] }
+    setP({ ...p, features }) // optimistic; reload restores on failure
+    api.updateFeatures(features).catch((e) => flash('บันทึกไม่สำเร็จ: ' + e.message)).finally(load)
+  }
   const makeCode = (body, label) => api.lineBindCode(body)
     .then((r) => setCode({ ...r, label })).catch((e) => flash('สร้างรหัสไม่สำเร็จ: ' + e.message))
   const addLoc = () => api.createLocation({ name: newLoc.trim() })
@@ -103,8 +109,8 @@ export default function PlatformSettings({ flash }) {
       <div className="card form-card">
         <h3 style={{ margin: '0 0 8px' }}>ฟีเจอร์ของร้าน</h3>
         {p.feature_keys.map((k) => (
-          <label key={k} style={{ display: 'block', margin: '6px 0' }}>
-            <input type="checkbox" checked={p.features[k]} onChange={() => toggle(k)} /> {FEATURE_LABELS[k] || k}
+          <label key={k} style={checkLabel}>
+            <input type="checkbox" style={checkInput} checked={p.features[k]} onChange={() => toggle(k)} /> {FEATURE_LABELS[k] || k}
           </label>
         ))}
       </div>
