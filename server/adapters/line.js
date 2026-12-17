@@ -79,6 +79,8 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
         throw e;
       }
     },
+    groupMemberCount: async (groupId) =>
+      (await call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/members/count`)).count,
     groupMemberProfile: (groupId, userId) =>
       call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`),
   };

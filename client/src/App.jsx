@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { outstandingAmount, cashChange, queueStateLabel } from './checkout.js'
 import { reportRange } from '../../server/business-time.js'
 import { api, baht, getToken, getUser, setAuth, clearAuth } from './api'
+import PlatformSettings from './PlatformSettings.jsx'
 
 const N = (v) => Number(v || 0)
 
@@ -3238,6 +3239,7 @@ function Settings({ flash }) {
 
   return (
     <>
+      <PlatformSettings flash={flash} />
       <div className="card form-card">
         <h3 style={{ margin: '0 0 8px' }}>ค่าเริ่มต้นทั้งร้าน</h3>
         <div className="meta" style={{ marginBottom: 10 }}>เพดาน/โควต้าที่พนักงานทำได้เองโดยไม่ต้องขออนุมัติเจ้าของ (เจ้าของไม่จำกัด)</div>

@@ -43,9 +43,10 @@ test('parse group commands', () => {
   assert.deepEqual(parseCommand(' เข้างาน '), { kind: 'in', place: '' });
   assert.deepEqual(parseCommand('เข้างาน  สาขารอง'), { kind: 'in', place: 'สาขารอง' });
   assert.deepEqual(parseCommand('ออกงาน'), { kind: 'out' });
-  assert.deepEqual(parseCommand('ผูกกลุ่ม 123456'), { kind: 'bind', code: '123456' });
+  assert.deepEqual(parseCommand('ผูกกลุ่ม ab3k9xqz'), { kind: 'bind_group', code: 'AB3K9XQZ' });
+  assert.deepEqual(parseCommand('ผูกพนักงาน AB3K9XQZ'), { kind: 'bind_staff', code: 'AB3K9XQZ' });
   assert.equal(parseCommand('สวัสดี'), null);
-  assert.equal(parseCommand('ผูกกลุ่ม 12'), null);
+  assert.equal(parseCommand('ผูกกลุ่ม LAZY01'), null); // a shop code is not a bind code
 });
 
 test('pick location: named, single open, ask when ambiguous', () => {

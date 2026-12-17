@@ -260,6 +260,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS location_one_default ON location(store_id) WHE
 INSERT INTO location (store_id, name, is_default)
   SELECT s.id, 'สาขาหลัก', TRUE FROM store s
    WHERE NOT EXISTS (SELECT 1 FROM location l WHERE l.store_id = s.id AND l.is_default);
+-- Booking mode per location (used by customer LINE booking, plan step 2/4):
+-- 'direct' = book into free slots; 'approval' = request posted to the staff
+-- group, expires after approval_timeout_min with no answer.
+ALTER TABLE location ADD COLUMN IF NOT EXISTS booking_mode TEXT NOT NULL DEFAULT 'direct';
+ALTER TABLE location ADD COLUMN IF NOT EXISTS approval_timeout_min INTEGER NOT NULL DEFAULT 30;
+DO $$ BEGIN
+  ALTER TABLE location ADD CONSTRAINT location_booking_mode_chk CHECK (booking_mode IN ('direct','approval'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 ALTER TABLE ticket     ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS location_id INTEGER REFERENCES location(id);
 UPDATE ticket t SET location_id = l.id FROM location l
@@ -270,40 +278,58 @@ UPDATE attendance a SET location_id = l.id FROM location l
 -- Feature toggles per store: {"line_attendance":true,"appointments":false,...}.
 ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS features JSONB NOT NULL DEFAULT '{}';
 
--- Per-store LINE Messaging API channel. Secret + token are AES-256-GCM
--- ciphertext (server/secret-box.js, key from SETTINGS_ENC_KEY) and are never
--- returned by the API or written to audit_log.
+-- Customer side: each shop's own LINE OA (chat + postback CRM). Secret + token
+-- are AES-256-GCM ciphertext (server/secret-box.js, key SETTINGS_ENC_KEY) and
+-- are never returned by the API or written to audit_log.
 CREATE TABLE IF NOT EXISTS store_line (
   store_id           INTEGER PRIMARY KEY REFERENCES store(id),
   channel_id         TEXT,
   channel_secret_enc TEXT,
   access_token_enc   TEXT,
-  liff_id            TEXT,
-  staff_group_id     TEXT,
-  group_bind_code    TEXT,          -- one-time code typed in the staff group to bind it
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Staff ↔ LINE user. LINE user IDs are per provider, so they are unique per store.
+-- Staff side: ONE platform OA (owo, credentials in env) shared by every store.
+-- Its staff groups map to a store (and optionally a branch).
+CREATE TABLE IF NOT EXISTS line_staff_group (
+  group_id    TEXT PRIMARY KEY,
+  store_id    INTEGER NOT NULL REFERENCES store(id),
+  location_id INTEGER REFERENCES location(id),   -- NULL = whole store
+  bound_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS line_staff_group_store ON line_staff_group(store_id);
+
+-- Staff ↔ LINE user under the owo provider (unique per store).
 ALTER TABLE app_user ADD COLUMN IF NOT EXISTS line_user_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS app_user_line_uniq
   ON app_user(store_id, line_user_id) WHERE line_user_id IS NOT NULL;
 
--- LINE users seen in the staff group who are not linked to a staff yet; the
--- owner settings page maps them (nobody can type a U... id by hand).
-CREATE TABLE IF NOT EXISTS line_pending_user (
-  store_id     INTEGER NOT NULL REFERENCES store(id),
-  line_user_id TEXT NOT NULL,
-  display_name TEXT,
-  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (store_id, line_user_id)
+-- One-time, expiring codes the owner makes in settings and someone types to
+-- the owo bot: "ผูกกลุ่ม <code>" binds a group, "ผูกพนักงาน <code>" links the
+-- sender to a staff. Typing a shop code can never claim a shop.
+CREATE TABLE IF NOT EXISTS line_bind_code (
+  code        TEXT PRIMARY KEY,
+  store_id    INTEGER NOT NULL REFERENCES store(id),
+  kind        TEXT NOT NULL CHECK (kind IN ('group','staff')),
+  location_id INTEGER REFERENCES location(id),   -- kind=group: bind group to this branch
+  user_id     INTEGER REFERENCES app_user(id),   -- kind=staff: staff to link
+  created_by  INTEGER,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  used_at     TIMESTAMPTZ
 );
 
--- One morning attendance post per store per business day (claimed before the
--- push so a restart or a second tick never posts twice).
+-- One morning attendance post per staff group per business day (claimed
+-- before the push so a restart or a second tick never posts twice).
 CREATE TABLE IF NOT EXISTS line_daily_post (
-  store_id  INTEGER NOT NULL REFERENCES store(id),
+  group_id  TEXT NOT NULL,
   day       DATE NOT NULL,
   posted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (store_id, day)
+  PRIMARY KEY (group_id, day)
+);
+
+-- Shared owo push quota (counted per recipient, as LINE bills it).
+CREATE TABLE IF NOT EXISTS line_push_usage (
+  month      TEXT PRIMARY KEY,                 -- 'YYYY-MM' business time
+  recipients INTEGER NOT NULL DEFAULT 0,
+  pushes     INTEGER NOT NULL DEFAULT 0
 );

@@ -18,6 +18,7 @@ import { createBeamAdapter } from './adapters/beam.js';
 import { createBeamBoltAdapter } from './adapters/beamBolt.js';
 import { createLineAdapter, createLineClient, verifyLineSignature, retryKeyFor } from './adapters/line.js';
 import { secretBox } from './secret-box.js';
+import * as lineHooks from './line-hooks.js';
 import {
   businessClock, morningPostDue, autoCheckoutDue, parseCommand, pickLocation,
   morningPostMessage, chooseLocationMessage, summaryText, validHhmm,
@@ -2503,14 +2504,24 @@ app.get('/api/queue', async (req, res) => {
 });
 
 // ======================================================================
-// §LINE-1 Platform features per store: locations, feature toggles, per-store
-// LINE channel, LINE attendance in the staff group.
+// §LINE-1 Platform features per store: locations, feature toggles, LINE.
+// Two LINE sides:
+//  - staff bot = ONE platform OA (owo), credentials in env, POST /line/staff/webhook,
+//    groups mapped to store (+branch) by one-time bind codes. Owned here.
+//  - customer CRM = each shop's own OA (store_line), POST /line/webhook/:code.
+//    Handler logic lives in line-hooks.js (lazy-pos-crm desk).
 // ======================================================================
 const FEATURE_KEYS = ['line_attendance', 'appointments', 'line_booking', 'ai_call', 'line_notify'];
 const box = secretBox(process.env.SETTINGS_ENC_KEY);
 if (!box) console.log('[line] SETTINGS_ENC_KEY not set: per-store LINE secrets cannot be saved or used');
+const STAFF_BOT_SECRET = process.env.LINE_STAFF_CHANNEL_SECRET || '';
+const STAFF_BOT_TOKEN = process.env.LINE_STAFF_CHANNEL_ACCESS_TOKEN || '';
+const staffBot = STAFF_BOT_TOKEN ? createLineClient({ accessToken: STAFF_BOT_TOKEN }) : null;
+if (!staffBot) console.log('[line] staff bot not configured (LINE_STAFF_CHANNEL_*): no group posts');
+// Free plan = 300 recipients/month, shared by every store on the owo OA.
+const STAFF_PUSH_LIMIT = Number(process.env.LINE_STAFF_PUSH_LIMIT) || 300;
 const LINE_AUTO_CHECKOUT_AT = process.env.LINE_AUTO_CHECKOUT_AT || '02:00';
-const LINE_USER_ID_RE = /^U[0-9a-f]{32}$/;
+const BIND_CODE_TTL_MIN = 15;
 
 async function ensureDefaultLocations(query) {
   await query(`INSERT INTO location (store_id, name, is_default)
@@ -2538,21 +2549,73 @@ async function storeFeatures(storeId) {
   return (await q('SELECT features FROM store_settings WHERE store_id=$1', [storeId])).rows[0]?.features || {};
 }
 
-// Decrypted LINE config for a store, or null when not configured. A secret that
-// fails to decrypt (key rotated/missing) counts as not configured.
-async function lineConfig(storeId) {
-  const row = (await q('SELECT * FROM store_line WHERE store_id=$1', [storeId])).rows[0];
-  if (!row) return null;
-  const open = (v) => { try { return v && box ? box.open(v) : null; } catch { return null; } };
-  return { ...row, secret: open(row.channel_secret_enc), token: open(row.access_token_enc) };
-}
-
 async function onDutyToday(storeId) {
   return (await q(
     `SELECT a.user_id, u.name, a.location_id, a.check_in_at
        FROM attendance a JOIN app_user u ON u.id = a.user_id AND u.store_id = a.store_id
       WHERE a.store_id=$1 AND a.day=CURRENT_DATE AND a.check_in_at IS NOT NULL AND a.check_out_at IS NULL
       ORDER BY a.check_in_at`, [storeId])).rows;
+}
+
+// ---- shared owo push quota ----
+async function staffPushUsage(month) {
+  const r = (await q('SELECT recipients, pushes FROM line_push_usage WHERE month=$1', [month])).rows[0];
+  return { month, recipients: r?.recipients || 0, pushes: r?.pushes || 0, limit: STAFF_PUSH_LIMIT };
+}
+
+// Push to one staff group, counted against the shared monthly quota (per
+// recipient = group member count, as LINE bills it). Refuses once the month is
+// spent so one shop cannot silently fail everyone's posts; warns at 80%.
+// Prefer reply tokens everywhere else — replies are free.
+async function staffPushToGroup(groupId, messages, retryKeyName) {
+  if (!staffBot) throw new Error('staff bot not configured');
+  const month = businessClock().day.slice(0, 7);
+  const before = await staffPushUsage(month);
+  if (before.recipients >= STAFF_PUSH_LIMIT) {
+    console.warn(`[line staff quota] ${month} exhausted (${before.recipients}/${STAFF_PUSH_LIMIT}); push skipped`);
+    throw new Error('staff push quota exhausted');
+  }
+  const { duplicate } = await staffBot.push(groupId, messages, retryKeyName ? retryKeyFor(retryKeyName) : undefined);
+  if (duplicate) return { duplicate };
+  let n = 1;
+  try { n = Number(await staffBot.groupMemberCount(groupId)) || 1; } catch {}
+  const after = (await q(
+    `INSERT INTO line_push_usage (month, recipients, pushes) VALUES ($1,$2,1)
+     ON CONFLICT (month) DO UPDATE SET recipients = line_push_usage.recipients + $2, pushes = line_push_usage.pushes + 1
+     RETURNING recipients`, [month, n])).rows[0].recipients;
+  if (after >= 0.8 * STAFF_PUSH_LIMIT && before.recipients < 0.8 * STAFF_PUSH_LIMIT)
+    console.warn(`[line staff quota] ${month} at ${after}/${STAFF_PUSH_LIMIT} recipients (80%+)`);
+  return { duplicate: false, recipients: n };
+}
+
+// Post to a store's staff group for a branch: the group bound to that branch,
+// else the store-wide group. For other features (new booking, approvals).
+async function staffPush(storeId, locationId, messages, retryKeyName) {
+  const g = (await q(
+    `SELECT group_id FROM line_staff_group WHERE store_id=$1 AND (location_id=$2 OR location_id IS NULL)
+      ORDER BY (location_id IS NULL), bound_at LIMIT 1`, [storeId, locationId ?? null])).rows[0];
+  if (!g) throw new Error('no staff group bound');
+  return staffPushToGroup(g.group_id, messages, retryKeyName);
+}
+
+// Consume a one-time bind code (single use, unexpired, right kind) and apply it
+// in the same transaction, so a failed apply does not burn the code.
+async function consumeBindCode(code, kind, apply) {
+  const client = await pool.connect();
+  const query = (t, p) => client.query(t, p);
+  try {
+    await query('BEGIN');
+    const row = (await query(
+      `UPDATE line_bind_code SET used_at=now()
+        WHERE code=$1 AND kind=$2 AND used_at IS NULL AND expires_at > now() RETURNING *`, [code, kind])).rows[0];
+    if (!row) { await query('ROLLBACK'); return null; }
+    const result = await apply(row, query);
+    await query('COMMIT');
+    return { row, result };
+  } catch (e) {
+    await query('ROLLBACK');
+    throw e;
+  } finally { client.release(); }
 }
 
 // LINE path check-in: a second press keeps the first check-in time (only a
@@ -2578,114 +2641,161 @@ async function lineCheckOut(storeId, userId) {
       RETURNING day`, [storeId, userId])).rows[0] || null;
 }
 
-async function handleLineEvent(storeId, cfg, ev) {
-  if (ev.type !== 'message' || ev.message?.type !== 'text') return;
-  const cmd = parseCommand(ev.message.text);
-  if (!cmd) return;
+const textMsg = (msg) => (typeof msg === 'string' ? { type: 'text', text: msg } : msg);
+
+async function handleStaffEvent(ev) {
   const src = ev.source || {};
-  const client = cfg.token ? createLineClient({ accessToken: cfg.token }) : null;
-  const reply = async (msg) => {
-    if (client && ev.replyToken) await client.reply(ev.replyToken, [typeof msg === 'string' ? { type: 'text', text: msg } : msg]);
-  };
+  const reply = async (msg) => { if (staffBot && ev.replyToken) await staffBot.reply(ev.replyToken, [textMsg(msg)]); };
 
-  if (cmd.kind === 'bind') {
-    if (src.type !== 'group' || !src.groupId || !cfg.group_bind_code) return;
-    const bound = (await q(
-      `UPDATE store_line SET staff_group_id=$2, group_bind_code=NULL, updated_at=now()
-        WHERE store_id=$1 AND group_bind_code=$3 RETURNING store_id`,
-      [storeId, src.groupId, cmd.code])).rows[0];
-    if (!bound) return;
-    await audit(null, storeId, 'line_group_bind', 'store_line', storeId, { via: 'line' });
-    return reply('ผูกกลุ่มนี้เป็นกลุ่มช่างแล้ว ✅');
+  if (ev.type === 'join' && src.type === 'group') {
+    return reply('สวัสดีค่ะ 🙏 เจ้าของร้าน: สร้าง "รหัสผูกกลุ่ม" ในหน้าตั้งค่า แล้วพิมพ์ ผูกกลุ่ม <รหัส> ในกลุ่มนี้');
+  }
+  const cmd = ev.type === 'message' && ev.message?.type === 'text' ? parseCommand(ev.message.text) : null;
+
+  if (cmd?.kind === 'bind_group') {
+    if (src.type !== 'group' || !src.groupId) return reply('พิมพ์รหัสผูกกลุ่มในกลุ่มช่างเท่านั้น');
+    const done = await consumeBindCode(cmd.code, 'group', (row, query) => query(
+      `INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,$2,$3)
+       ON CONFLICT (group_id) DO UPDATE SET store_id=$2, location_id=$3, bound_at=now()`,
+      [src.groupId, row.store_id, row.location_id]));
+    if (!done) return reply('รหัสไม่ถูกต้องหรือหมดอายุ — สร้างรหัสใหม่ในหน้าตั้งค่า');
+    await audit(done.row.created_by, done.row.store_id, 'line_group_bind', 'line_staff_group', src.groupId,
+      { location_id: done.row.location_id });
+    const loc = done.row.location_id
+      ? (await q('SELECT name FROM location WHERE id=$1', [done.row.location_id])).rows[0]?.name : null;
+    return reply(`ผูกกลุ่มนี้เป็นกลุ่มช่างแล้ว ✅${loc ? ` (${loc})` : ''}\nช่าง: ขอรหัสจากเจ้าของร้าน แล้วพิมพ์ ผูกพนักงาน <รหัส>`);
   }
 
-  // Attendance: only from the bound staff group, only with the feature on.
-  if (src.type !== 'group' || !cfg.staff_group_id || src.groupId !== cfg.staff_group_id) return;
-  if (!(await storeFeatures(storeId)).line_attendance) return;
-  if (!src.userId) return reply('ระบบอ่านบัญชี LINE ของคุณไม่ได้ (ต้องใช้ LINE บนมือถือ)');
-
-  const user = (await q(
-    `SELECT id, name FROM app_user
-      WHERE store_id=$1 AND line_user_id=$2 AND role='staff' AND active`, [storeId, src.userId])).rows[0];
-  if (!user) {
-    let displayName = null;
-    try { displayName = client ? (await client.groupMemberProfile(src.groupId, src.userId)).displayName || null : null; } catch {}
-    await q(
-      `INSERT INTO line_pending_user (store_id, line_user_id, display_name) VALUES ($1,$2,$3)
-       ON CONFLICT (store_id, line_user_id) DO UPDATE SET
-         display_name = COALESCE(EXCLUDED.display_name, line_pending_user.display_name), last_seen_at = now()`,
-      [storeId, src.userId, displayName]);
-    return reply(`ยังไม่ได้ผูก LINE${displayName ? ` "${displayName}"` : ''} กับพนักงาน — ให้เจ้าของร้านผูกในหน้าตั้งค่า แล้วกดใหม่`);
+  if (cmd?.kind === 'bind_staff') {
+    if (!src.userId) return reply('ระบบอ่านบัญชี LINE ของคุณไม่ได้ (ต้องใช้ LINE บนมือถือ)');
+    let done;
+    try {
+      done = await consumeBindCode(cmd.code, 'staff', (row, query) => query(
+        `UPDATE app_user SET line_user_id=$3 WHERE id=$1 AND store_id=$2 AND role='staff' AND active RETURNING name`,
+        [row.user_id, row.store_id, src.userId]).then((r) => {
+        if (!r.rows[0]) throw Object.assign(new Error('staff gone'), { bindReply: 'พนักงานคนนี้ถูกปิดใช้งานแล้ว' });
+        return r.rows[0];
+      }));
+    } catch (e) {
+      if (e.code === '23505') return reply('บัญชี LINE นี้ผูกกับพนักงานอีกคนในร้านนี้แล้ว');
+      if (e.bindReply) return reply(e.bindReply);
+      throw e;
+    }
+    if (!done) return reply('รหัสไม่ถูกต้องหรือหมดอายุ — ขอรหัสใหม่จากเจ้าของร้าน');
+    await audit(done.row.created_by, done.row.store_id, 'staff_line_link', 'app_user', done.row.user_id, { via: 'line' });
+    return reply(`ผูก LINE กับ ${done.result.name} แล้ว ✅ กด "เข้างาน" ได้เลย`);
   }
 
-  const locations = await storeLocations(storeId);
-  let head;
-  if (cmd.kind === 'in') {
-    const pick = pickLocation(cmd.place, locations, businessClock());
-    if (pick.ask) return reply(chooseLocationMessage(pick.choices));
-    if (!pick.loc) return reply(`ไม่พบสาขา "${cmd.place}"`);
-    await lineCheckIn(storeId, user.id, pick.loc.id);
-    await audit(user.id, storeId, 'attendance_check_in', 'app_user', user.id, { via: 'line', location_id: pick.loc.id });
-    head = `✅ ${user.name} เข้างาน${locations.filter((l) => l.active).length > 1 ? ' ' + pick.loc.name : ''}`;
-  } else {
-    if (!(await lineCheckOut(storeId, user.id))) return reply(`${user.name} ยังไม่ได้เข้างาน`);
-    await audit(user.id, storeId, 'attendance_check_out', 'app_user', user.id, { via: 'line' });
-    head = `👋 ${user.name} ออกงานแล้ว`;
+  if (src.type !== 'group' || !src.groupId) return;
+  const group = (await q('SELECT * FROM line_staff_group WHERE group_id=$1', [src.groupId])).rows[0];
+  if (!group) return;
+  const storeId = group.store_id;
+  const staffUser = src.userId ? (await q(
+    `SELECT id, name FROM app_user WHERE store_id=$1 AND line_user_id=$2 AND role='staff' AND active`,
+    [storeId, src.userId])).rows[0] || null : null;
+
+  if (cmd?.kind === 'in' || cmd?.kind === 'out') {
+    if (!(await storeFeatures(storeId)).line_attendance) return;
+    if (!src.userId) return reply('ระบบอ่านบัญชี LINE ของคุณไม่ได้ (ต้องใช้ LINE บนมือถือ)');
+    if (!staffUser) return reply('ยังไม่ได้ผูก LINE กับพนักงาน — ขอรหัสจากเจ้าของร้าน แล้วพิมพ์ ผูกพนักงาน <รหัส>');
+    const all = await storeLocations(storeId);
+    // A group bound to a branch checks staff into that branch only.
+    const locations = group.location_id ? all.filter((l) => l.id === group.location_id) : all;
+    let head;
+    if (cmd.kind === 'in') {
+      const pick = pickLocation(cmd.place, locations, businessClock());
+      if (pick.ask) return reply(chooseLocationMessage(pick.choices));
+      if (!pick.loc) return reply(`ไม่พบสาขา "${cmd.place}"`);
+      await lineCheckIn(storeId, staffUser.id, pick.loc.id);
+      await audit(staffUser.id, storeId, 'attendance_check_in', 'app_user', staffUser.id, { via: 'line', location_id: pick.loc.id });
+      head = `✅ ${staffUser.name} เข้างาน${all.filter((l) => l.active).length > 1 ? ' ' + pick.loc.name : ''}`;
+    } else {
+      if (!(await lineCheckOut(storeId, staffUser.id))) return reply(`${staffUser.name} ยังไม่ได้เข้างาน`);
+      await audit(staffUser.id, storeId, 'attendance_check_out', 'app_user', staffUser.id, { via: 'line' });
+      head = `👋 ${staffUser.name} ออกงานแล้ว`;
+    }
+    return reply(summaryText(head, all, await onDutyToday(storeId)));
   }
-  return reply(summaryText(head, locations, await onDutyToday(storeId)));
+
+  // Anything else in a bound staff group (postbacks, other text) → CRM hooks.
+  await lineHooks.onStaffGroupEvent(
+    { storeId, locationId: group.location_id, groupId: src.groupId, staffUser, q, audit, reply, staffPush }, ev);
 }
 
-// ---- LINE webhook (PUBLIC — authenticated by that store's channel secret) ----
-// Always 200 on a valid signature (also for LINE's empty "verify" call) so LINE
-// never redelivers; one bad event must not drop the rest.
+// LINE webhooks: always 200 on a valid signature (also LINE's empty "verify"
+// call) so LINE never redelivers; one bad event must not drop the rest.
+async function runEvents(events, handle, tag) {
+  for (const ev of Array.isArray(events) ? events : []) {
+    try { await handle(ev); } catch (e) { console.error(tag, e.message); }
+  }
+}
+
+app.post('/line/staff/webhook', async (req, res) => {
+  if (!STAFF_BOT_SECRET || !verifyLineSignature(STAFF_BOT_SECRET, req.rawBody, req.get('x-line-signature')))
+    return res.status(401).json({ error: 'bad signature' });
+  await runEvents(req.body?.events, handleStaffEvent, '[line staff webhook]');
+  res.json({ ok: true });
+});
+
+// ---- customer side: shop's own OA (owned by lazy-pos-crm from here) ----
+async function lineConfig(storeId) {
+  const row = (await q('SELECT * FROM store_line WHERE store_id=$1', [storeId])).rows[0];
+  if (!row) return null;
+  const open = (v) => { try { return v && box ? box.open(v) : null; } catch { return null; } };
+  return { ...row, secret: open(row.channel_secret_enc), token: open(row.access_token_enc) };
+}
+
 app.post('/line/webhook/:code', async (req, res) => {
   const store = (await q('SELECT id FROM store WHERE code=$1', [req.params.code])).rows[0];
   if (!store) return res.status(404).json({ error: 'not found' });
   const cfg = await lineConfig(store.id);
   if (!cfg?.secret || !verifyLineSignature(cfg.secret, req.rawBody, req.get('x-line-signature')))
     return res.status(401).json({ error: 'bad signature' });
-  for (const ev of Array.isArray(req.body?.events) ? req.body.events : []) {
-    try { await handleLineEvent(store.id, cfg, ev); } catch (e) { console.error('[line webhook]', store.id, e.message); }
-  }
+  const client = cfg.token ? createLineClient({ accessToken: cfg.token }) : null;
+  await runEvents(req.body?.events, (ev) => lineHooks.onCustomerEvent({
+    storeId: store.id, q, audit, client, staffPush,
+    reply: async (msg) => { if (client && ev.replyToken) await client.reply(ev.replyToken, [textMsg(msg)]); },
+  }, ev), '[line customer webhook]');
   res.json({ ok: true });
 });
 
-// ---- scheduler: morning attendance post + 02:00 auto check-out ----
+// ---- scheduler: morning attendance post per staff group + 02:00 auto check-out ----
 let lineTickRunning = false;
 async function lineTick(now = new Date()) {
   if (lineTickRunning) return;
   lineTickRunning = true;
   try {
     const clock = businessClock(now);
-    const stores = (await q(
-      `SELECT sl.store_id, sl.staff_group_id, sl.access_token_enc
-         FROM store_settings ss LEFT JOIN store_line sl ON sl.store_id = ss.store_id
-        WHERE (ss.features->>'line_attendance')::boolean IS TRUE`)).rows;
-    for (const s of stores) {
+    const featureOn = `(ss.features->>'line_attendance')::boolean IS TRUE`;
+    if (autoCheckoutDue(clock, LINE_AUTO_CHECKOUT_AT)) {
+      await q(
+        `UPDATE attendance a SET check_out_at = ((a.day + 1) + $1::time)::timestamptz
+           FROM store_settings ss
+          WHERE ss.store_id = a.store_id AND ${featureOn}
+            AND a.day < $2::date AND a.check_in_at IS NOT NULL AND a.check_out_at IS NULL`,
+        [LINE_AUTO_CHECKOUT_AT, clock.day]);
+    }
+    if (!staffBot) return;
+    const groups = (await q(
+      `SELECT g.* FROM line_staff_group g JOIN store_settings ss ON ss.store_id = g.store_id WHERE ${featureOn}`)).rows;
+    for (const g of groups) {
       try {
-        if (autoCheckoutDue(clock, LINE_AUTO_CHECKOUT_AT)) {
-          await q(
-            `UPDATE attendance SET check_out_at = ((day + 1) + $2::time)::timestamptz
-              WHERE store_id=$1 AND day < $3::date AND check_in_at IS NOT NULL AND check_out_at IS NULL`,
-            [s.store_id, LINE_AUTO_CHECKOUT_AT, clock.day]);
-        }
-        if (!s.staff_group_id || !s.access_token_enc || !box) continue;
-        const { due, open } = morningPostDue(await storeLocations(s.store_id), clock);
+        const all = await storeLocations(g.store_id);
+        const { due, open } = morningPostDue(g.location_id ? all.filter((l) => l.id === g.location_id) : all, clock);
         if (!due) continue;
         const claimed = (await q(
-          'INSERT INTO line_daily_post (store_id, day) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING store_id',
-          [s.store_id, clock.day])).rows[0];
+          'INSERT INTO line_daily_post (group_id, day) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING group_id',
+          [g.group_id, clock.day])).rows[0];
         if (!claimed) continue;
         try {
-          await createLineClient({ accessToken: box.open(s.access_token_enc) })
-            .push(s.staff_group_id, [morningPostMessage(open)], retryKeyFor(`attendance:${s.store_id}:${clock.day}`));
+          await staffPushToGroup(g.group_id, [morningPostMessage(open)], `attendance:${g.group_id}:${clock.day}`);
         } catch (e) {
           // Release the claim so the next tick retries; the same retry key makes
           // LINE drop a duplicate if the first push did land.
-          await q('DELETE FROM line_daily_post WHERE store_id=$1 AND day=$2', [s.store_id, clock.day]);
+          await q('DELETE FROM line_daily_post WHERE group_id=$1 AND day=$2', [g.group_id, clock.day]);
           throw e;
         }
-      } catch (e) { console.error('[line tick]', s.store_id, e.message); }
+      } catch (e) { console.error('[line tick]', g.group_id, e.message); }
     }
   } finally { lineTickRunning = false; }
 }
@@ -2708,6 +2818,7 @@ function cleanDates(raw) {
   if (!Array.isArray(raw) || !raw.every((d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))) return undefined;
   return [...new Set(raw)].sort();
 }
+const BOOKING_MODES = ['direct', 'approval'];
 
 // Location status: open/online = at least one staff checked in there now.
 app.get('/api/locations', async (req, res) => {
@@ -2718,54 +2829,68 @@ app.get('/api/locations', async (req, res) => {
   }));
 });
 
+const NEW_LOCATION = { name: '', hours: {}, closed_dates: [], active: true, booking_mode: 'direct', approval_timeout_min: 30 };
+function locationInput(b, cur = NEW_LOCATION) {
+  const pick = (k, clean) => (b[k] === undefined ? cur[k] : clean(b[k]));
+  const out = {
+    name: pick('name', (v) => (typeof v === 'string' ? v.trim() : '')),
+    hours: pick('hours', cleanHours),
+    closed_dates: pick('closed_dates', cleanDates),
+    active: pick('active', (v) => !!v),
+    booking_mode: pick('booking_mode', (v) => v),
+    approval_timeout_min: pick('approval_timeout_min', Number),
+  };
+  const ok = out.name && out.hours !== undefined && out.closed_dates !== undefined
+    && BOOKING_MODES.includes(out.booking_mode)
+    && Number.isInteger(out.approval_timeout_min) && out.approval_timeout_min >= 5 && out.approval_timeout_min <= 1440;
+  return ok ? out : null;
+}
+
 app.post('/api/locations', requireOwner, async (req, res) => {
-  const b = req.body || {};
-  const name = typeof b.name === 'string' ? b.name.trim() : '';
-  const hours = cleanHours(b.hours); const closed = cleanDates(b.closed_dates);
-  if (!name || hours === undefined || closed === undefined) return res.status(400).json({ error: 'name, hours or closed_dates invalid' });
+  const v = locationInput(req.body || {});
+  if (!v) return res.status(400).json({ error: 'invalid location' });
   const row = (await q(
-    'INSERT INTO location (store_id, name, hours, closed_dates) VALUES ($1,$2,$3,$4) RETURNING *',
-    [req.user.storeId, name, hours, JSON.stringify(closed)])).rows[0];
-  await audit(req.user.id, req.user.storeId, 'location_create', 'location', row.id, { name, hours, closed_dates: closed });
+    `INSERT INTO location (store_id, name, hours, closed_dates, active, booking_mode, approval_timeout_min)
+     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+    [req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active, v.booking_mode, v.approval_timeout_min])).rows[0];
+  await audit(req.user.id, req.user.storeId, 'location_create', 'location', row.id, v);
   res.json(row);
 });
 
 app.put('/api/locations/:id', requireOwner, async (req, res) => {
   const cur = (await q('SELECT * FROM location WHERE id=$1 AND store_id=$2', [req.params.id, req.user.storeId])).rows[0];
   if (!cur) return res.status(404).json({ error: 'location not found' });
-  const b = req.body || {};
-  const name = b.name === undefined ? cur.name : (typeof b.name === 'string' ? b.name.trim() : '');
-  const hours = b.hours === undefined ? cur.hours : cleanHours(b.hours);
-  const closed = b.closed_dates === undefined ? cur.closed_dates : cleanDates(b.closed_dates);
-  const active = b.active === undefined ? cur.active : !!b.active;
-  if (!name || hours === undefined || closed === undefined) return res.status(400).json({ error: 'name, hours or closed_dates invalid' });
-  if (cur.is_default && !active) return res.status(400).json({ error: 'default location cannot be deactivated' });
+  const v = locationInput(req.body || {}, cur);
+  if (!v) return res.status(400).json({ error: 'invalid location' });
+  if (cur.is_default && !v.active) return res.status(400).json({ error: 'default location cannot be deactivated' });
   const row = (await q(
-    'UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6 WHERE id=$1 AND store_id=$2 RETURNING *',
-    [cur.id, req.user.storeId, name, hours, JSON.stringify(closed), active])).rows[0];
-  await audit(req.user.id, req.user.storeId, 'location_update', 'location', row.id, { name, hours, closed_dates: closed, active });
+    `UPDATE location SET name=$3, hours=$4, closed_dates=$5, active=$6, booking_mode=$7, approval_timeout_min=$8
+      WHERE id=$1 AND store_id=$2 RETURNING *`,
+    [cur.id, req.user.storeId, v.name, v.hours, JSON.stringify(v.closed_dates), v.active, v.booking_mode, v.approval_timeout_min])).rows[0];
+  await audit(req.user.id, req.user.storeId, 'location_update', 'location', row.id, v);
   res.json(row);
 });
 
-// ---- owner platform settings: features + LINE channel + staff LINE links ----
-// Never returns or audits the channel secret / access token (not even sealed).
+// ---- owner platform settings: features, staff bot groups/links, customer OA ----
+// Never returns or audits the shop OA secret / token (not even sealed).
 app.get('/api/platform', requireOwner, async (req, res) => {
   const storeId = req.user.storeId;
-  const [store, features, locations, line, staff, pending] = await Promise.all([
+  const [store, features, locations, line, staff, groups, quota] = await Promise.all([
     q('SELECT id, code, name FROM store WHERE id=$1', [storeId]).then((r) => r.rows[0]),
     storeFeatures(storeId),
     storeLocations(storeId),
-    q('SELECT * FROM store_line WHERE store_id=$1', [storeId]).then((r) => r.rows[0] || {}),
-    q("SELECT id, name, line_user_id FROM app_user WHERE store_id=$1 AND role='staff' AND active ORDER BY name", [storeId]).then((r) => r.rows),
-    q('SELECT line_user_id, display_name, last_seen_at FROM line_pending_user WHERE store_id=$1 ORDER BY last_seen_at DESC', [storeId]).then((r) => r.rows),
+    q('SELECT channel_id, channel_secret_enc, access_token_enc FROM store_line WHERE store_id=$1', [storeId]).then((r) => r.rows[0] || {}),
+    q("SELECT id, name, line_user_id IS NOT NULL AS line_linked FROM app_user WHERE store_id=$1 AND role='staff' AND active ORDER BY name", [storeId]).then((r) => r.rows),
+    q('SELECT group_id, location_id, bound_at FROM line_staff_group WHERE store_id=$1 ORDER BY bound_at', [storeId]).then((r) => r.rows),
+    staffPushUsage(businessClock().day.slice(0, 7)),
   ]);
   res.json({
     store, feature_keys: FEATURE_KEYS,
     features: Object.fromEntries(FEATURE_KEYS.map((k) => [k, !!features[k]])),
-    locations, staff, pending_line_users: pending, encryption_ready: !!box,
-    line: {
-      channel_id: line.channel_id || null, liff_id: line.liff_id || null,
-      staff_group_id: line.staff_group_id || null, group_bind_code: line.group_bind_code || null,
+    locations, staff, encryption_ready: !!box,
+    staff_bot: { configured: !!staffBot, groups, quota },
+    customer_line: {
+      channel_id: line.channel_id || null,
       has_secret: !!line.channel_secret_enc, has_token: !!line.access_token_enc,
       webhook_path: `/line/webhook/${store.code}`,
     },
@@ -2782,58 +2907,66 @@ app.put('/api/platform/features', requireOwner, async (req, res) => {
   res.json({ features });
 });
 
+// Bind code for the owo staff bot: kind 'group' (+ optional location_id) or
+// kind 'staff' (+ user_id). Single use, expires in BIND_CODE_TTL_MIN.
+app.post('/api/platform/line/bind-code', requireOwner, async (req, res) => {
+  const b = req.body || {};
+  const storeId = req.user.storeId;
+  let locationId = null; let userId = null;
+  if (b.kind === 'group') {
+    if (b.location_id != null && b.location_id !== '') {
+      locationId = await resolveLocationId(storeId, b.location_id);
+      if (!locationId) return res.status(404).json({ error: 'location not found' });
+    }
+  } else if (b.kind === 'staff') {
+    userId = (await q("SELECT id FROM app_user WHERE id=$1 AND store_id=$2 AND role='staff' AND active",
+      [b.user_id, storeId])).rows[0]?.id;
+    if (!userId) return res.status(404).json({ error: 'staff not found' });
+  } else return res.status(400).json({ error: 'kind must be group or staff' });
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const code = Array.from({ length: 8 }, () => alphabet[randomInt(alphabet.length)]).join('');
+  const row = (await q(
+    `INSERT INTO line_bind_code (code, store_id, kind, location_id, user_id, created_by, expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6, now() + make_interval(mins => $7)) RETURNING code, kind, expires_at`,
+    [code, storeId, b.kind, locationId, userId, req.user.id, BIND_CODE_TTL_MIN])).rows[0];
+  await audit(req.user.id, storeId, 'line_bind_code', 'line_bind_code', null, { kind: b.kind, location_id: locationId, user_id: userId });
+  res.json({ ...row, command: `${b.kind === 'group' ? 'ผูกกลุ่ม' : 'ผูกพนักงาน'} ${row.code}` });
+});
+
+app.delete('/api/platform/line/groups/:groupId', requireOwner, async (req, res) => {
+  const r = await q('DELETE FROM line_staff_group WHERE group_id=$1 AND store_id=$2', [req.params.groupId, req.user.storeId]);
+  if (!r.rowCount) return res.status(404).json({ error: 'group not found' });
+  await audit(req.user.id, req.user.storeId, 'line_group_unbind', 'line_staff_group', req.params.groupId, null);
+  res.json({ ok: true });
+});
+
+app.delete('/api/users/:id/line', requireOwner, async (req, res) => {
+  const r = await q("UPDATE app_user SET line_user_id=NULL WHERE id=$1 AND store_id=$2 AND role='staff'", [req.params.id, req.user.storeId]);
+  if (!r.rowCount) return res.status(404).json({ error: 'staff not found' });
+  await audit(req.user.id, req.user.storeId, 'staff_line_unlink', 'app_user', req.params.id, null);
+  res.json({ ok: true });
+});
+
+// Customer OA credentials (lazy-pos-crm owns this from here).
 // Secrets: non-empty string = replace (sealed), omitted/'' = keep current.
 app.put('/api/platform/line', requireOwner, async (req, res) => {
   const b = req.body || {};
   const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
   const secret = str(b.channel_secret); const token = str(b.access_token);
   if ((secret || token) && !box) return res.status(503).json({ error: 'settings_encryption_key_missing' });
-  const keep = (k) => b[k] === undefined;
   const row = (await q(
-    `INSERT INTO store_line (store_id, channel_id, liff_id, staff_group_id, channel_secret_enc, access_token_enc)
-     VALUES ($1,$2,$3,$4,$5,$6)
+    `INSERT INTO store_line (store_id, channel_id, channel_secret_enc, access_token_enc)
+     VALUES ($1,$2,$3,$4)
      ON CONFLICT (store_id) DO UPDATE SET
-       channel_id = CASE WHEN $7 THEN store_line.channel_id ELSE EXCLUDED.channel_id END,
-       liff_id = CASE WHEN $8 THEN store_line.liff_id ELSE EXCLUDED.liff_id END,
-       staff_group_id = CASE WHEN $9 THEN store_line.staff_group_id ELSE EXCLUDED.staff_group_id END,
+       channel_id = CASE WHEN $5 THEN store_line.channel_id ELSE EXCLUDED.channel_id END,
        channel_secret_enc = COALESCE(EXCLUDED.channel_secret_enc, store_line.channel_secret_enc),
        access_token_enc = COALESCE(EXCLUDED.access_token_enc, store_line.access_token_enc),
        updated_at = now()
-     RETURNING channel_id, liff_id, staff_group_id`,
-    [req.user.storeId, str(b.channel_id), str(b.liff_id), str(b.staff_group_id),
-     secret && box.seal(secret), token && box.seal(token),
-     keep('channel_id'), keep('liff_id'), keep('staff_group_id')])).rows[0];
+     RETURNING channel_id`,
+    [req.user.storeId, str(b.channel_id), secret && box.seal(secret), token && box.seal(token), b.channel_id === undefined])).rows[0];
   await audit(req.user.id, req.user.storeId, 'line_settings_update', 'store_line', req.user.storeId,
     { ...row, secret_changed: !!secret, token_changed: !!token });
   res.json({ ...row, secret_changed: !!secret, token_changed: !!token });
-});
-
-// One-time code: type "ผูกกลุ่ม <code>" in the staff group to bind it.
-app.post('/api/platform/line/bind-code', requireOwner, async (req, res) => {
-  const code = String(randomInt(0, 1e6)).padStart(6, '0');
-  await q(
-    `INSERT INTO store_line (store_id, group_bind_code) VALUES ($1,$2)
-     ON CONFLICT (store_id) DO UPDATE SET group_bind_code=$2, updated_at=now()`, [req.user.storeId, code]);
-  await audit(req.user.id, req.user.storeId, 'line_bind_code', 'store_line', req.user.storeId, null);
-  res.json({ code });
-});
-
-// Link (or unlink with null) a staff to a LINE user seen in the staff group.
-app.put('/api/users/:id/line', requireOwner, async (req, res) => {
-  const raw = req.body?.line_user_id;
-  const lineUserId = raw == null || raw === '' ? null : String(raw);
-  if (lineUserId && !LINE_USER_ID_RE.test(lineUserId)) return res.status(400).json({ error: 'bad line_user_id' });
-  const u = (await q("SELECT id FROM app_user WHERE id=$1 AND store_id=$2 AND role='staff'", [req.params.id, req.user.storeId])).rows[0];
-  if (!u) return res.status(404).json({ error: 'staff not found' });
-  try {
-    await q('UPDATE app_user SET line_user_id=$3 WHERE id=$1 AND store_id=$2', [u.id, req.user.storeId, lineUserId]);
-  } catch (e) {
-    if (e.code === '23505') return res.status(409).json({ error: 'line_user_already_linked' });
-    throw e;
-  }
-  if (lineUserId) await q('DELETE FROM line_pending_user WHERE store_id=$1 AND line_user_id=$2', [req.user.storeId, lineUserId]);
-  await audit(req.user.id, req.user.storeId, lineUserId ? 'staff_line_link' : 'staff_line_unlink', 'app_user', u.id, null);
-  res.json({ id: u.id, line_user_id: lineUserId });
 });
 
 // ---- static client ----
