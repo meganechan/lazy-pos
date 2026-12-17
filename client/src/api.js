@@ -185,6 +185,7 @@ export const api = {
   createLocation: (body) => j('/api/locations', { method: 'POST', body: JSON.stringify(body) }),
   updateLocation: (id, body) => j(`/api/locations/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   platform: () => j('/api/platform'),
+  updateNotify: (notify) => j('/api/platform/notify', { method: 'PUT', body: JSON.stringify(notify) }),
   updateFeatures: (features) => j('/api/platform/features', { method: 'PUT', body: JSON.stringify({ features }) }),
   lineBindCode: (body) => j('/api/platform/line/bind-code', { method: 'POST', body: JSON.stringify(body) }),
   unbindLineGroup: (groupId) => j(`/api/platform/line/groups/${encodeURIComponent(groupId)}`, { method: 'DELETE' }),
