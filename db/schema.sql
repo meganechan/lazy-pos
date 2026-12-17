@@ -326,3 +326,15 @@ CREATE TABLE IF NOT EXISTS line_push_usage (
   recipients INTEGER NOT NULL DEFAULT 0,
   pushes     INTEGER NOT NULL DEFAULT 0
 );
+
+-- §LINE-5 Staff group notifications. Options per store under the line_notify
+-- feature: {"new_ticket": false, "summary_revenue": true}.
+ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS notify JSONB NOT NULL DEFAULT '{}';
+-- One end-of-day summary per staff group per business day: sent with the reply
+-- to the last check-out (free), else pushed at the auto check-out time.
+CREATE TABLE IF NOT EXISTS line_daily_summary (
+  group_id TEXT NOT NULL,
+  day      DATE NOT NULL,
+  sent_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, day)
+);

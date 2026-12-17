@@ -48,6 +48,7 @@ export function parseCommand(text) {
   let m;
   if ((m = t.match(/^เข้างาน(?: (.+))?$/))) return { kind: 'in', place: m[1] || '' };
   if (/^ออกงาน$/.test(t)) return { kind: 'out' };
+  if (/^สรุปยอด$/.test(t)) return { kind: 'summary' };
   if ((m = t.match(/^ผูกกลุ่ม ([A-Za-z2-9]{8})$/))) return { kind: 'bind_group', code: m[1].toUpperCase() };
   if ((m = t.match(/^ผูกพนักงาน ([A-Za-z2-9]{8})$/))) return { kind: 'bind_staff', code: m[1].toUpperCase() };
   return null;

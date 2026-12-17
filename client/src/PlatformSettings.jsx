@@ -88,6 +88,11 @@ export default function PlatformSettings({ flash }) {
     setP({ ...p, features }) // optimistic; reload restores on failure
     api.updateFeatures(features).catch((e) => flash('บันทึกไม่สำเร็จ: ' + e.message)).finally(load)
   }
+  const setNotify = (k) => {
+    const notify = { ...p.notify, [k]: !p.notify[k] }
+    setP({ ...p, notify })
+    api.updateNotify(notify).catch((e) => flash('บันทึกไม่สำเร็จ: ' + e.message)).finally(load)
+  }
   const makeCode = (body, label) => api.lineBindCode(body)
     .then((r) => setCode({ ...r, label })).catch((e) => flash('สร้างรหัสไม่สำเร็จ: ' + e.message))
   const addLoc = () => api.createLocation({ name: newLoc.trim() })
@@ -103,6 +108,18 @@ export default function PlatformSettings({ flash }) {
             <input type="checkbox" style={checkInput} checked={p.features[k]} onChange={() => toggle(k)} /> {FEATURE_LABELS[k] || k}
           </label>
         ))}
+        {p.features.line_notify && (
+          <div style={{ marginLeft: 26 }}>
+            <div className="meta">สรุปยอดส่งในกลุ่มช่างตอนคนสุดท้ายออกงาน หรือพิมพ์ "สรุปยอด"</div>
+            <label style={checkLabel}>
+              <input type="checkbox" style={checkInput} checked={p.notify.summary_revenue} onChange={() => setNotify('summary_revenue')} /> แสดงยอดเงินในสรุป
+            </label>
+            <label style={checkLabel}>
+              <input type="checkbox" style={checkInput} checked={p.notify.new_ticket} onChange={() => setNotify('new_ticket')} /> แจ้งคิวใหม่ทุกบิลในกลุ่ม
+            </label>
+            <div className="meta">แจ้งคิวใหม่กินโควต้าข้อความ: 1 บิล = จำนวนคนในกลุ่ม</div>
+          </div>
+        )}
       </div>
 
       <div className="card form-card">

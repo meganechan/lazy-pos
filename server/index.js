@@ -23,6 +23,7 @@ import {
   businessClock, morningPostDue, autoCheckoutDue, parseCommand, pickLocation,
   morningPostMessage, chooseLocationMessage, summaryText, validHhmm,
 } from './line-attendance.js';
+import { summaryMessage, newTicketText, previousDay } from './line-notify.js';
 import {
   hashPin,
   verifyPin,
@@ -1639,6 +1640,8 @@ app.post('/api/tickets', async (req, res) => {
      VALUES ($1,$2,$3,$4,$5,'open',$6) RETURNING *`,
     [req.user.storeId, member_id || null, staff_name || 'Front desk',
      assigned_user_id || null, req.user.id, locationId])).rows[0];
+  // Never blocks or fails the bill: LINE problems only log.
+  notifyNewTicket(req.user.storeId, t).catch((e) => console.error('[line notify]', e.message));
   res.json(await ticketDetail(t.id, req.user.storeId));
 });
 
@@ -2567,7 +2570,7 @@ async function staffPushUsage(month) {
 // recipient = group member count, as LINE bills it). Refuses once the month is
 // spent so one shop cannot silently fail everyone's posts; warns at 80%.
 // Prefer reply tokens everywhere else — replies are free.
-async function staffPushToGroup(groupId, messages, retryKeyName) {
+async function staffPushToGroup(groupId, messages, retryKeyName, pushOpts) {
   if (!staffBot) throw new Error('staff bot not configured');
   const month = businessClock().day.slice(0, 7);
   const before = await staffPushUsage(month);
@@ -2575,7 +2578,7 @@ async function staffPushToGroup(groupId, messages, retryKeyName) {
     console.warn(`[line staff quota] ${month} exhausted (${before.recipients}/${STAFF_PUSH_LIMIT}); push skipped`);
     throw new Error('staff push quota exhausted');
   }
-  const { duplicate } = await staffBot.push(groupId, messages, retryKeyName ? retryKeyFor(retryKeyName) : undefined);
+  const { duplicate } = await staffBot.push(groupId, messages, retryKeyName ? retryKeyFor(retryKeyName) : undefined, pushOpts);
   if (duplicate) return { duplicate };
   let n = 1;
   try { n = Number(await staffBot.groupMemberCount(groupId)) || 1; } catch {}
@@ -2638,14 +2641,86 @@ async function lineCheckOut(storeId, userId) {
     `UPDATE attendance SET check_out_at = now()
       WHERE store_id=$1 AND user_id=$2 AND day >= CURRENT_DATE - 1
         AND check_in_at IS NOT NULL AND check_out_at IS NULL
-      RETURNING day`, [storeId, userId])).rows[0] || null;
+      RETURNING to_char(day, 'YYYY-MM-DD') AS day`, [storeId, userId])).rows[0] || null;
+}
+
+// ---- §LINE-5 notifications ----
+async function notifyOptions(storeId) {
+  const r = (await q('SELECT features, notify FROM store_settings WHERE store_id=$1', [storeId])).rows[0] || {};
+  const n = r.notify || {};
+  return { on: !!r.features?.line_notify, new_ticket: !!n.new_ticket, summary_revenue: n.summary_revenue !== false };
+}
+
+// Day summary for a staff group: its bound branch, or every active branch.
+async function groupSummary(group, day) {
+  const locs = (await storeLocations(group.store_id))
+    .filter((l) => (group.location_id ? l.id === group.location_id : l.active));
+  const rows = (await q(
+    `SELECT t.location_id, COALESCE(t.assigned_user_id, t.created_by) AS user_id, u.name,
+            COUNT(DISTINCT p.ticket_id)::int AS bills, COALESCE(SUM(p.amount),0)::float AS amount
+       FROM payment p JOIN ticket t ON t.id = p.ticket_id
+       LEFT JOIN app_user u ON u.id = COALESCE(t.assigned_user_id, t.created_by) AND u.store_id = t.store_id
+      WHERE p.status='success' AND t.store_id=$1 AND t.voided_at IS NULL
+        AND p.created_at >= $2::date AND p.created_at < ($2::date + 1)
+        AND t.location_id = ANY($3)
+      GROUP BY t.location_id, COALESCE(t.assigned_user_id, t.created_by), u.name
+      ORDER BY amount DESC`, [group.store_id, day, locs.map((l) => l.id)])).rows;
+  const branches = locs.map((l) => {
+    const staff = rows.filter((r) => r.location_id === l.id);
+    return { name: l.name, staff, bills: staff.reduce((n, r) => n + r.bills, 0), revenue: staff.reduce((n, r) => n + r.amount, 0) };
+  });
+  const { summary_revenue } = await notifyOptions(group.store_id);
+  return { text: summaryMessage(day, branches, summary_revenue), bills: branches.reduce((n, b) => n + b.bills, 0) };
+}
+
+const claimSummary = async (groupId, day) => !!(await q(
+  'INSERT INTO line_daily_summary (group_id, day) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING group_id',
+  [groupId, day])).rows[0];
+
+// Fallback for days nobody checked out via LINE: push the summary silently
+// (no sound at 02:00). Days with no sales send nothing, so no quota is spent.
+async function pushMissedSummaries(day) {
+  const groups = (await q(
+    `SELECT g.* FROM line_staff_group g JOIN store_settings ss ON ss.store_id = g.store_id
+      WHERE (ss.features->>'line_notify')::boolean IS TRUE`)).rows;
+  for (const g of groups) {
+    try {
+      if (!(await claimSummary(g.group_id, day))) continue;
+      const s = await groupSummary(g, day);
+      if (!s.bills) continue;
+      try {
+        await staffPushToGroup(g.group_id, [{ type: 'text', text: s.text }], `summary:${g.group_id}:${day}`, { notificationDisabled: true });
+      } catch (e) {
+        await q('DELETE FROM line_daily_summary WHERE group_id=$1 AND day=$2', [g.group_id, day]);
+        throw e;
+      }
+    } catch (e) { console.error('[line summary]', g.group_id, e.message); }
+  }
+}
+
+// Opt-in (notify.new_ticket): every bill costs a push × group members.
+async function notifyNewTicket(storeId, ticket) {
+  const opts = await notifyOptions(storeId);
+  if (!opts.on || !opts.new_ticket || !staffBot) return;
+  const d = (await q(
+    `SELECT m.name AS member_name, u.name AS staff_name, l.name AS branch_name,
+            (SELECT count(*) FROM location WHERE store_id=$2 AND active) AS branches
+       FROM ticket t
+       LEFT JOIN member m ON m.id = t.member_id AND m.store_id = t.store_id
+       LEFT JOIN app_user u ON u.id = t.assigned_user_id AND u.store_id = t.store_id
+       LEFT JOIN location l ON l.id = t.location_id
+      WHERE t.id=$1 AND t.store_id=$2`, [ticket.id, storeId])).rows[0];
+  await staffPush(storeId, ticket.location_id, [{ type: 'text', text: newTicketText({
+    id: ticket.id, member_name: d.member_name, staff_name: d.staff_name,
+    branch_name: Number(d.branches) > 1 ? d.branch_name : null,
+  }) }], `ticket:${ticket.id}:new`);
 }
 
 const textMsg = (msg) => (typeof msg === 'string' ? { type: 'text', text: msg } : msg);
 
 async function handleStaffEvent(ev) {
   const src = ev.source || {};
-  const reply = async (msg) => { if (staffBot && ev.replyToken) await staffBot.reply(ev.replyToken, [textMsg(msg)]); };
+  const reply = async (msg) => { if (staffBot && ev.replyToken) await staffBot.reply(ev.replyToken, [].concat(msg).map(textMsg)); };
 
   if (ev.type === 'join' && src.type === 'group') {
     return reply('สวัสดีค่ะ 🙏 เจ้าของร้าน: สร้าง "รหัสผูกกลุ่ม" ในหน้าตั้งค่า แล้วพิมพ์ ผูกกลุ่ม <รหัส> ในกลุ่มนี้');
@@ -2694,6 +2769,11 @@ async function handleStaffEvent(ev) {
     `SELECT id, name FROM app_user WHERE store_id=$1 AND line_user_id=$2 AND role='staff' AND active`,
     [storeId, src.userId])).rows[0] || null : null;
 
+  if (cmd?.kind === 'summary') {
+    if (!(await notifyOptions(storeId)).on) return;
+    return reply((await groupSummary(group, businessClock().day)).text);
+  }
+
   if (cmd?.kind === 'in' || cmd?.kind === 'out') {
     if (!(await storeFeatures(storeId)).line_attendance) return;
     if (!src.userId) return reply('ระบบอ่านบัญชี LINE ของคุณไม่ได้ (ต้องใช้ LINE บนมือถือ)');
@@ -2710,9 +2790,17 @@ async function handleStaffEvent(ev) {
       await audit(staffUser.id, storeId, 'attendance_check_in', 'app_user', staffUser.id, { via: 'line', location_id: pick.loc.id });
       head = `✅ ${staffUser.name} เข้างาน${all.filter((l) => l.active).length > 1 ? ' ' + pick.loc.name : ''}`;
     } else {
-      if (!(await lineCheckOut(storeId, staffUser.id))) return reply(`${staffUser.name} ยังไม่ได้เข้างาน`);
+      const closed = await lineCheckOut(storeId, staffUser.id);
+      if (!closed) return reply(`${staffUser.name} ยังไม่ได้เข้างาน`);
       await audit(staffUser.id, storeId, 'attendance_check_out', 'app_user', staffUser.id, { via: 'line' });
       head = `👋 ${staffUser.name} ออกงานแล้ว`;
+      // Last one out of this group's branches → day summary rides on the reply (free).
+      const onDuty = await onDutyToday(storeId);
+      if (!onDuty.some((r) => locations.some((l) => l.id === r.location_id))
+          && (await notifyOptions(storeId)).on && await claimSummary(group.group_id, closed.day)) {
+        return reply([summaryText(head, all, onDuty), (await groupSummary(group, closed.day)).text]);
+      }
+      return reply(summaryText(head, all, onDuty));
     }
     return reply(summaryText(head, all, await onDutyToday(storeId)));
   }
@@ -2774,6 +2862,7 @@ async function lineTick(now = new Date()) {
           WHERE ss.store_id = a.store_id AND ${featureOn}
             AND a.day < $2::date AND a.check_in_at IS NOT NULL AND a.check_out_at IS NULL`,
         [LINE_AUTO_CHECKOUT_AT, clock.day]);
+      if (staffBot) await pushMissedSummaries(previousDay(clock.day));
     }
     if (!staffBot) return;
     const groups = (await q(
@@ -2884,6 +2973,7 @@ app.get('/api/platform', requireOwner, async (req, res) => {
     store, feature_keys: FEATURE_KEYS,
     features: Object.fromEntries(FEATURE_KEYS.map((k) => [k, !!features[k]])),
     locations, staff, encryption_ready: !!box,
+    notify: await notifyOptions(storeId).then(({ new_ticket, summary_revenue }) => ({ new_ticket, summary_revenue })),
     staff_bot: { configured: !!staffBot, groups, quota },
     customer_line: {
       channel_id: line.channel_id || null,
@@ -2901,6 +2991,16 @@ app.put('/api/platform/features', requireOwner, async (req, res) => {
      ON CONFLICT (store_id) DO UPDATE SET features=$2, updated_at=now()`, [req.user.storeId, features]);
   await audit(req.user.id, req.user.storeId, 'features_update', 'store_settings', req.user.storeId, features);
   res.json({ features });
+});
+
+app.put('/api/platform/notify', requireOwner, async (req, res) => {
+  const b = req.body || {};
+  const notify = { new_ticket: !!b.new_ticket, summary_revenue: b.summary_revenue !== false };
+  await q(
+    `INSERT INTO store_settings (store_id, notify) VALUES ($1,$2)
+     ON CONFLICT (store_id) DO UPDATE SET notify=$2, updated_at=now()`, [req.user.storeId, notify]);
+  await audit(req.user.id, req.user.storeId, 'notify_update', 'store_settings', req.user.storeId, notify);
+  res.json({ notify });
 });
 
 // Bind code for the owo staff bot: kind 'group' (+ optional location_id) or

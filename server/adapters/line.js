@@ -70,9 +70,12 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
   return {
     reply: (replyToken, messages) => call('POST', '/v2/bot/message/reply', { replyToken, messages }),
     // Returns { duplicate: true } when LINE already accepted this retry key.
-    async push(to, messages, retryKey) {
+    // opts.notificationDisabled: deliver without sound/notification.
+    async push(to, messages, retryKey, opts = {}) {
       try {
-        await call('POST', '/v2/bot/message/push', { to, messages }, retryKey ? { 'X-Line-Retry-Key': retryKey } : {});
+        await call('POST', '/v2/bot/message/push',
+          { to, messages, ...(opts.notificationDisabled ? { notificationDisabled: true } : {}) },
+          retryKey ? { 'X-Line-Retry-Key': retryKey } : {});
         return { duplicate: false };
       } catch (e) {
         if (e.status === 409 && retryKey) return { duplicate: true };
