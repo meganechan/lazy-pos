@@ -3104,5 +3104,6 @@ withRetry(bootstrap).then(() => {
   app.listen(PORT, () => console.log(`[lazy-pos] listening on :${PORT}`));
   const tickMs = Number(process.env.LINE_TICK_MS) || 60_000;
   setInterval(() => lineTick().catch((e) => console.error('[line tick]', e.message)), tickMs).unref();
-  setInterval(() => crm.tick().catch((e) => console.error('[crm tick]', e.message)), tickMs).unref();
+  // Own knob: tests that speed up LINE_TICK_MS don't also run the CRM queries every tick.
+  setInterval(() => crm.tick().catch((e) => console.error('[crm tick]', e.message)), Number(process.env.CRM_TICK_MS) || 60_000).unref();
 }).catch(e => { console.error(e); process.exit(1); });

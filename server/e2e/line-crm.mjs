@@ -33,6 +33,7 @@ const h = await startServer({ env: {
   LINE_API_BASE: `http://127.0.0.1:${fake.address().port}`,
   SETTINGS_ENC_KEY: randomBytes(32).toString('base64'),
   LINE_TICK_MS: '200',
+  CRM_TICK_MS: '200',
   LINE_STAFF_CHANNEL_ACCESS_TOKEN: 'owo-staff-token',
   LINE_STAFF_CHANNEL_SECRET: 'owo-staff-secret',
 } });
