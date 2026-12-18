@@ -593,7 +593,9 @@ export async function handleCustomerEvent(ctx, ev) {
     case 'cancel': {
       if (!memberId) return ctx.reply(quick('ยังไม่มีนัด', MENU));
       const row = (await q(
-        `UPDATE appointment SET status='cancelled', decided_at=now()
+        // decided_by NULL = the customer's own cancel (not echoed back), also
+        // after a technician had confirmed it.
+        `UPDATE appointment SET status='cancelled', decided_at=now(), decided_by=NULL
           WHERE id=$1 AND store_id=$2 AND member_id=$3 AND status IN ('pending','confirmed')
             AND starts_at > now() + make_interval(mins => $4::int) RETURNING id, location_id`,
         [pick('id'), ctx.storeId, memberId, CANCEL_BEFORE_MIN])).rows[0];
