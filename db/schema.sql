@@ -480,3 +480,21 @@ ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS failed BOOLEAN NOT NULL 
 -- §CRM-1 booking UX (2026-12-18): "ask the shop" requests have no technician
 -- until someone confirms (the confirmer takes it).
 ALTER TABLE appointment ALTER COLUMN staff_user_id DROP NOT NULL;
+
+-- §CRM-1 booking by time + what the customer wants (2026-12-19): no service
+-- menu; the customer's picked jobs + free text, and reference photos.
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS note TEXT;
+-- Reference photos a customer sends in the booking chat (PDPA: purged by the
+-- CRM tick 1 day if never booked, 7 days after reject/expiry/cancel, 30 days
+-- after the appointment). Served to the staff group at /r/<token>.
+CREATE TABLE IF NOT EXISTS booking_ref_image (
+  id             SERIAL PRIMARY KEY,
+  store_id       INTEGER NOT NULL REFERENCES store(id),
+  line_user_id   TEXT NOT NULL,
+  appointment_id INTEGER REFERENCES appointment(id),
+  token          TEXT NOT NULL UNIQUE,
+  content_type   TEXT NOT NULL,
+  data           BYTEA NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS booking_ref_image_appt ON booking_ref_image(appointment_id);

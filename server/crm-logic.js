@@ -8,6 +8,39 @@ export const LEAD_MIN = 30;          // earliest bookable start = now + 30 min
 export const CANCEL_BEFORE_MIN = 60; // customer may cancel until 1 h before
 export const REMIND_BEFORE_MIN = 120;
 export const CHAT_STATE_TTL_MIN = 30;
+// Tony 2026-12-19: the customer picks a time, then types / sends photos of what
+// they want — no service menu. A slot is held for this long.
+// ponytail: one default for every booking; add a one-tap job type (or a
+// per-store setting) if 60 min is wrong for many jobs.
+export const DEFAULT_BOOKING_MIN = 60;
+// Reference photos from the customer (shown to the staff group as links).
+export const REF_MAX_IMAGES = 4;
+export const REF_MAX_BYTES = 5 * 1024 * 1024;
+export const NOTE_MAX = 500;
+// Job guide (Tony 2026-12-19): one customer often has several things done, so
+// no single "service" question — tap any of these (toggle), then "เสร็จแล้ว".
+// Minutes add up to hold the slot.
+// ponytail: fixed list + minutes; make them a per-store setting when a shop
+// needs other jobs or times.
+export const JOBS = [
+  ['hand', 'มือ', 60], ['foot', 'เท้า', 60], ['ext', 'ต่อเล็บ', 90],
+  ['remove', 'ถอด/ล้าง', 30], ['spa', 'สปา', 45], ['unsure', 'ยังไม่แน่ใจ', 0],
+];
+export const JOB_MAX_MIN = 240;
+export const cleanJobs = (keys) => JOBS.map(([k]) => k).filter((k) => (keys || []).includes(k));
+export function jobsMinutes(keys) {
+  const sum = JOBS.filter(([k]) => (keys || []).includes(k)).reduce((n, [, , m]) => n + m, 0);
+  return Math.min(JOB_MAX_MIN, sum || DEFAULT_BOOKING_MIN); // nothing / only "ยังไม่แน่ใจ" → default
+}
+export const jobsLabel = (keys) => JOBS.filter(([k]) => (keys || []).includes(k)).map(([, l]) => l).join(', ');
+export function jobsPicker(keys, images = 0) {
+  const sel = cleanJobs(keys);
+  const head = sel.length ? `เลือกแล้ว: ${jobsLabel(sel)} (ประมาณ ${jobsMinutes(sel)} นาที)` : 'ยังไม่ได้เลือก';
+  return quick(
+    `ทำอะไรบ้าง? กดได้หลายอย่าง แล้วกด "เสร็จแล้ว"\nพิมพ์รายละเอียด/ช่างที่อยากได้ หรือส่งรูปลายได้เลย\n${head}${images ? ` · รูป ${images}` : ''}`,
+    [...JOBS.map(([k, l]) => pb(`${sel.includes(k) ? '✓ ' : ''}${l}`, `a=job&k=${k}`, l)), pb('เสร็จแล้ว ›', 'a=jobsdone', 'เสร็จแล้ว')],
+  );
+}
 export const MAX_OPEN_PER_MEMBER = 2; // open (upcoming) bookings one customer may hold
 // ponytail: a location whose close time is null ("varies", RM) books until
 // 20:00; make it a per-location field if a shop needs another default.
@@ -95,7 +128,7 @@ export const datePicker = (today) => ({
   action: { type: 'datetimepicker', label: 'เลือกวัน', data: 'a=date', mode: 'date', initial: today, min: today, max: addDays(today, ADVANCE_DAYS) },
 });
 
-export const PDPA_SHORT = 'ร้านเก็บชื่อ/เบอร์/LINE ID ไว้ใช้เรื่องนัดและแต้มเท่านั้น';
+export const PDPA_SHORT = 'ร้านเก็บชื่อ/เบอร์/LINE ID และรูปที่ส่งมา ไว้ใช้เรื่องนัดและแต้มเท่านั้น (รูปลบภายใน 30 วัน)';
 export const consentOffer = () => pb('รับข่าวสาร/โปรจากร้าน', 'a=consent&v=1', 'รับข่าวสาร/โปรจากร้าน');
 
 // 'วันนี้' / 'พรุ่งนี้' / 'ศ. 19 ธ.ค.' for a YYYY-MM-DD business date.
@@ -103,31 +136,6 @@ export function dayLabel(date, today) {
   if (date === today) return 'วันนี้';
   if (date === addDays(today, 1)) return 'พรุ่งนี้';
   return new Intl.DateTimeFormat('th-TH', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(`${date}T00:00:00Z`));
-}
-
-// Flex carousel of services (LINE: ≤12 bubbles): over 12 → 11 per page plus a
-// "ดูบริการเพิ่ม" bubble to the next page.
-export function serviceCarousel(services, page = 0) {
-  const per = services.length > 12 ? 11 : 12;
-  const list = services.slice(page * per, page * per + per);
-  const more = services.length > (page + 1) * per;
-  const moreBubble = { type: 'bubble', size: 'micro',
-    body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: `อีก ${services.length - (page + 1) * per} บริการ`, size: 'sm', wrap: true }] },
-    footer: { type: 'box', layout: 'vertical', contents: [
-      { type: 'button', style: 'secondary', height: 'sm', action: { type: 'postback', label: 'ดูบริการเพิ่ม', data: `a=svcpage&p=${page + 1}`, displayText: 'ดูบริการเพิ่ม' } }] } };
-  return {
-    type: 'flex', altText: 'เลือกบริการ',
-    contents: { type: 'carousel', contents: [...list.map((s) => ({
-      type: 'bubble', size: 'micro',
-      body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
-        { type: 'text', text: s.name, weight: 'bold', wrap: true, size: 'sm' },
-        { type: 'text', text: `฿${Number(s.base_price).toLocaleString('en-US')} · ${s.duration_min} นาที`, size: 'xs', color: '#888888' },
-      ] },
-      footer: { type: 'box', layout: 'vertical', contents: [
-        { type: 'button', style: 'primary', height: 'sm', action: { type: 'postback', label: 'เลือก', data: `a=svc&id=${s.id}`, displayText: s.name } },
-      ] },
-    })), ...(more ? [moreBubble] : [])] },
-  };
 }
 
 // One card with every free start time, grouped morning / afternoon / evening,
@@ -169,8 +177,8 @@ export function timeCard({ title, subtitle, times, footer }) {
 const thDate = (d) => new Intl.DateTimeFormat('th-TH', { timeZone: 'Asia/Bangkok', weekday: 'short', day: 'numeric', month: 'short' }).format(d);
 const thTime = (d) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit' }).format(d);
 export const when = (d) => `${thDate(new Date(d))} ${thTime(new Date(d))}`;
-export const apptLine = (a) => `#${a.id} ${when(a.starts_at)} ${a.service_name || ''} · ${a.location_name || ''}${a.staff_name ? ' · ' + a.staff_name : ''}`.trim();
-export const STATUS_TH = { pending: 'รอร้านยืนยัน', confirmed: 'ยืนยันแล้ว', rejected: 'ร้านปฏิเสธ', expired: 'ร้านยังไม่ยืนยัน (หมดเวลา)', cancelled: 'ยกเลิกแล้ว' };
+export const apptLine = (a) => `#${a.id} ${when(a.starts_at)} · ${a.location_name || ''}${a.staff_name ? ' · ช่าง' + a.staff_name : ''}`;
+export const STATUS_TH = { pending: 'กำลังคอนเฟิร์มกับช่าง', confirmed: 'ยืนยันแล้ว', rejected: 'ร้านปฏิเสธ', expired: 'ร้านยังไม่ยืนยัน (หมดเวลา)', cancelled: 'ยกเลิกแล้ว' };
 
 // Staff-group request card: message actions so LINE includes who pressed.
 export function requestMessage(a) {
@@ -179,13 +187,20 @@ export function requestMessage(a) {
     altText: `คำขอจอง #${a.id} ${when(a.starts_at)}`,
     template: {
       type: 'buttons',
-      text: label2(`${a.source === 'line_request' ? 'ลูกค้าขอเวลา (นอกตาราง)' : 'คำขอจอง'} #${a.id}\n${when(a.starts_at)} ${a.service_name}\n${a.customer_name} · ${a.location_name}${a.staff_name ? ' · ' + a.staff_name : ''}\nตอบภายใน ${thTime(new Date(a.expires_at))}`),
+      text: label2(`${a.source === 'line_request' ? 'ลูกค้าขอเวลา (นอกตาราง)' : 'คำขอจอง'} #${a.id}\n${when(a.starts_at)} (${Math.round((new Date(a.ends_at) - new Date(a.starts_at)) / 60000)} นาที)\n${a.customer_name} · ${a.location_name}\nตอบภายใน ${thTime(new Date(a.expires_at))}`),
       actions: [
         { type: 'message', label: 'ยืนยัน', text: `ยืนยัน #${a.id}` },
         { type: 'message', label: 'ปฏิเสธ', text: `ปฏิเสธ #${a.id}` },
       ],
     },
   };
+}
+// What the customer asked for + reference photo links, sent with the card
+// (same push, so no extra quota).
+export function requestDetail(a, links) {
+  const lines = [`รายละเอียด #${a.id}: ${a.note || '(ไม่ได้ระบุ — ถามลูกค้าที่ร้าน)'}`];
+  if (links.length) lines.push(`รูปจากลูกค้า ${links.length} รูป:`, ...links);
+  return { type: 'text', text: lines.join('\n').slice(0, 5000) };
 }
 // Buttons template text without image: max 160 chars.
 const label2 = (s) => (s.length > 160 ? s.slice(0, 159) + '…' : s);

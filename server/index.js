@@ -2532,7 +2532,7 @@ const BIND_CODE_TTL_MIN = 15;
 // ponytail: platform-wide env knob, not an owner setting (an owner could raise
 // their own cap and drain everyone); per-store override when a paid plan exists.
 const STAFF_STORE_PUSH_CAP = Number(process.env.LINE_STAFF_STORE_PUSH_CAP) || 150;
-crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id), staffPush: (...a) => staffPush(...a) });
+crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id), staffPush: (...a) => staffPush(...a), publicBaseUrl: process.env.PUBLIC_BASE_URL || null });
 
 async function ensureDefaultLocations(query) {
   await query(`INSERT INTO location (store_id, name, is_default)
@@ -3116,6 +3116,8 @@ app.put('/api/platform/line', requireOwner, async (req, res) => {
 
 // ---- static client ----
 const clientDir = join(__dirname, '../client/dist');
+// §CRM-1 reference photo links for the staff group (public, unguessable token).
+app.use(crm.publicRouter);
 app.use(express.static(clientDir));
 app.get('*', (_req, res) => res.sendFile(join(clientDir, 'index.html')));
 

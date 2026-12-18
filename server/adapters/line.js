@@ -36,6 +36,8 @@ export function createLineAdapter(env = {}) {
 // env. LINE_API_BASE overrides the host so e2e can point at a fake LINE server.
 
 export const LINE_API_BASE = process.env.LINE_API_BASE || 'https://api.line.me';
+// Message content (images a customer sends) is served from a separate host.
+export const LINE_API_DATA_BASE = process.env.LINE_API_DATA_BASE || process.env.LINE_API_BASE || 'https://api-data.line.me';
 
 // x-line-signature = base64(HMAC-SHA256(channel secret, raw request body)).
 export function verifyLineSignature(secret, rawBody, signature) {
@@ -90,6 +92,14 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
         if (e.status === 409 && retryKey) return { duplicate: true };
         throw e;
       }
+    },
+    // Bytes of an image/file a user sent: { data: Buffer, type }.
+    async content(messageId) {
+      const r = await fetch(`${LINE_API_DATA_BASE}/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+        signal: AbortSignal.timeout(15000), headers: { authorization: `Bearer ${accessToken}` },
+      });
+      if (!r.ok) throw Object.assign(new Error(`LINE content ${messageId} → ${r.status}`), { status: r.status });
+      return { data: Buffer.from(await r.arrayBuffer()), type: (r.headers.get('content-type') || '').split(';')[0] };
     },
     // 1:1 friend's profile (displayName) — used to offer "use your LINE name".
     profile: (userId) => call('GET', `/v2/bot/profile/${encodeURIComponent(userId)}`),

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { freeSlots, openWindow, inHorizon, pointsFor, normalizePhone, parseDecision, quick, pb, requestMessage, instantOf, dayLabel, timeCard, serviceCarousel } from './crm-logic.js';
+import { freeSlots, openWindow, inHorizon, pointsFor, normalizePhone, parseDecision, quick, pb, requestMessage, instantOf, dayLabel, timeCard, jobsMinutes, jobsPicker, cleanJobs, requestDetail } from './crm-logic.js';
 
 // RM main: daily 11:00 (close varies → null), closed Wednesday.
 const main = { id: 1, active: true, closed_dates: ['2026-12-31'],
@@ -89,20 +89,29 @@ test('time card: all times, grouped, rows of 4, under the 30 KB flex limit', () 
   assert.deepEqual(c.contents.body.contents.filter((x) => x.type === 'text' && x.size === 'xs' && x.color).map((x) => x.text).slice(1), ['เช้า', 'บ่าย', 'เย็น']);
 });
 
-test('service carousel ≤ 12 bubbles; request card says it is outside the schedule', () => {
-  const svcs = Array.from({ length: 15 }, (_, i) => ({ id: i, name: 'S' + i, base_price: 350, duration_min: 30 }));
-  const r = requestMessage({ id: 3, source: 'line_request', starts_at: '2026-12-18T08:00:00Z', expires_at: '2026-12-18T07:30:00Z', service_name: 'x', customer_name: 'a', location_name: 'b', staff_name: null });
-  assert.match(r.template.text, /ลูกค้าขอเวลา/);
+test('request card says it is outside the schedule', () => {
+  const r = requestMessage({ id: 3, source: 'line_request', starts_at: '2026-12-18T08:00:00Z', ends_at: '2026-12-18T09:00:00Z', expires_at: '2026-12-18T07:30:00Z', customer_name: 'a', location_name: 'b' });
+  assert.match(r.template.text, /ลูกค้าขอเวลา/); assert.match(r.template.text, /60 นาที/);
 });
 
-test('carousel pages over 12 services; card footer labels fit (≤20)', () => {
-  const svcs = Array.from({ length: 15 }, (_, i) => ({ id: i, name: 'S' + i, base_price: 350, duration_min: 30 }));
-  const p0 = serviceCarousel(svcs, 0).contents.contents;
-  assert.equal(p0.length, 12);
-  assert.match(JSON.stringify(p0.at(-1)), /a=svcpage&p=1/);
-  const p1 = serviceCarousel(svcs, 1).contents.contents;
-  assert.equal(p1.length, 4); // 11 + 4 = 15, no "more"
-  assert.doesNotMatch(JSON.stringify(p1), /svcpage/);
-  const c = timeCard({ title: 't', subtitle: 's', times: ['10:00'], footer: [['เลือกช่าง', 'a=pickstaff'], ['ถามร้าน (เวลาอื่น)', 'a=ask'], ['เปลี่ยนวัน', 'a=days']] });
+
+test('card footer labels fit (≤20)', () => {
+  const c = timeCard({ title: 't', subtitle: 's', times: ['10:00'], footer: [['ถามร้าน (เวลาอื่น)', 'a=ask'], ['เปลี่ยนวัน', 'a=days']] });
   assert.ok(c.contents.footer.contents.every((b) => b.action.label.length <= 20));
 });
+
+test('job guide: minutes add up, unsure/none = 60, capped; picker marks picks', () => {
+  assert.equal(jobsMinutes([]), 60);
+  assert.equal(jobsMinutes(['unsure']), 60);
+  assert.equal(jobsMinutes(['hand', 'foot']), 120);
+  assert.equal(jobsMinutes(['hand', 'foot', 'ext', 'spa']), 240); // cap
+  assert.deepEqual(cleanJobs(['foot', 'bogus', 'hand']), ['hand', 'foot']);
+  const m = jobsPicker(['hand'], 2);
+  assert.ok(m.quickReply.items.length <= 13);
+  assert.equal(m.quickReply.items[0].action.label, '✓ มือ');
+  assert.equal(m.quickReply.items.at(-1).action.data, 'a=jobsdone');
+  assert.match(m.text, /ประมาณ 60 นาที/); assert.match(m.text, /รูป 2/);
+  const d = requestDetail({ id: 9, note: 'มือ — ลายดอกไม้ อยากได้ช่างกร' }, ['https://x/r/abc']);
+  assert.match(d.text, /ลายดอกไม้/); assert.match(d.text, /https:\/\/x\/r\/abc/);
+});
+
