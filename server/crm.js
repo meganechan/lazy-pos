@@ -6,6 +6,7 @@
 // index.js wires it once: crm.init(deps); app.use('/api', crm.router) after the
 // auth gate; crm.tick() on the scheduler. line-hooks.js forwards webhook events.
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import { createLineClient, retryKeyFor } from './adapters/line.js';
 import { businessClock } from './line-attendance.js';
 import {
@@ -75,16 +76,18 @@ async function marketingConsent(memberId) {
 
 // ---- push to a customer through the store OA (only for: approval result,
 // expiry, reminder, promotion). Failures never roll back booking state.
+// → 'sent' | 'retry' | 'permanent' (retrying cannot fix it: no token, no LINE
+// link, 401/403 = bad or revoked token).
 async function pushCustomer(storeId, appt, text, key) {
   try {
     const cfg = await d.lineConfig(storeId);
     const to = (await q('SELECT line_user_id FROM customer_line WHERE store_id=$1 AND member_id=$2', [storeId, appt.member_id])).rows[0]?.line_user_id;
-    if (!cfg?.token || !to) return false;
+    if (!cfg?.token || !to) return 'permanent';
     await createLineClient({ accessToken: cfg.token }).push(to, [quick(text, MENU)], retryKeyFor(key));
-    return true;
+    return 'sent';
   } catch (e) {
     console.error('[crm push]', storeId, key, e.message);
-    return false;
+    return e.status === 401 || e.status === 403 ? 'permanent' : 'retry';
   }
 }
 
@@ -159,24 +162,39 @@ export async function decideAppointment({ storeId, appointmentId, decision, staf
   return { ok: true, appointment: await apptView(storeId, appointmentId) };
 }
 
-// Tell the customer an approval outcome (confirmed / rejected / expired) once.
-// notified_status is claimed before the push and released if it fails, so the
-// tick retries; the LINE retry key drops a duplicate if the first push landed.
+// Tell the customer an outcome once: approval result (confirmed / rejected /
+// expired) or a cancel by the shop (decided_by set; a customer's own cancel
+// has decided_by NULL and is not echoed back). notified_status is claimed
+// before the push; a failure releases it with backoff 1, 5, 15, 60 min, then
+// gives up (also at once on 401/403 or no LINE link). The LINE retry key
+// drops a duplicate if an earlier push did land.
+const RETRY_BACKOFF_MIN = [1, 5, 15, 60];
+const OUTCOME_SQL = `(status IN ('confirmed','rejected','expired') OR (status='cancelled' AND decided_by IS NOT NULL))`;
 const OUTCOME_TEXT = {
+  cancelled: (a) => `ร้านยกเลิกนัดนี้ ขออภัย 🙏\n${apptLine(a)}\nติดต่อร้าน หรือจองเวลาใหม่ได้`,
   confirmed: (a) => `✅ ร้านยืนยันนัดแล้ว\n${apptLine(a)}`,
   rejected: (a) => `ร้านไม่สะดวกรับนัดนี้ ขออภัย 🙏\n${apptLine(a)}\nลองเลือกเวลาอื่นได้`,
   expired: (a) => `ร้านยังไม่ยืนยันนัดนี้ (หมดเวลารอ) ขออภัย 🙏\n${apptLine(a)}\nจองเวลาอื่นได้เลย`,
 };
 async function notifyOutcome(storeId, id) {
+  if (!(await bookingEnabled(storeId))) return;
   const claimed = (await q(
     `UPDATE appointment SET notified_status=status
-      WHERE id=$1 AND store_id=$2 AND status IN ('confirmed','rejected','expired') AND decided_at IS NOT NULL
-        AND notified_status IS DISTINCT FROM status RETURNING status, notified_status`,
-    [id, storeId])).rows[0];
+      WHERE id=$1 AND store_id=$2 AND ${OUTCOME_SQL} AND decided_at IS NOT NULL
+        AND notified_status IS DISTINCT FROM status
+        AND notify_attempts < $3 AND (notify_next_at IS NULL OR notify_next_at <= now())
+      RETURNING status, notify_attempts`,
+    [id, storeId, RETRY_BACKOFF_MIN.length])).rows[0];
   if (!claimed) return;
   const appt = await apptView(storeId, id);
-  if (!(await pushCustomer(storeId, appt, OUTCOME_TEXT[appt.status](appt), `appt:${id}:${appt.status}`)))
-    await q('UPDATE appointment SET notified_status=NULL WHERE id=$1 AND notified_status=$2', [id, appt.status]);
+  const r = await pushCustomer(storeId, appt, OUTCOME_TEXT[appt.status](appt), `appt:${id}:${appt.status}`);
+  if (r === 'sent') return;
+  const attempts = r === 'permanent' ? RETRY_BACKOFF_MIN.length : claimed.notify_attempts + 1;
+  await q(
+    `UPDATE appointment SET notified_status=NULL, notify_attempts=$3,
+            notify_next_at = now() + make_interval(mins => $4::int)
+      WHERE id=$1 AND notified_status=$2`,
+    [id, appt.status, attempts, RETRY_BACKOFF_MIN[Math.min(attempts, RETRY_BACKOFF_MIN.length) - 1]]);
 }
 
 // ---- chat state per LINE user (expires) ----
@@ -329,6 +347,11 @@ export async function handleCustomerEvent(ctx, ev) {
   const src = ev.source || {};
   if (src.type !== 'user' || !src.userId) return;
   if (!(await bookingEnabled(ctx.storeId))) return;
+  // LINE redelivers after timeouts; handle each webhookEventId once (same
+  // table as the staff webhook; pruned there after 2 days).
+  if (ev.webhookEventId && !(await q(
+    'INSERT INTO line_event_seen (event_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING event_id',
+    [ev.webhookEventId])).rows[0]) return;
   if (ev.type === 'unfollow') return;
   ctx = { ...ctx, userId: src.userId };
   const cust = await customerRow(ctx.storeId, src.userId);
@@ -410,14 +433,17 @@ export async function handleCustomerEvent(ctx, ev) {
       return askConfirm(ctx, st);
     }
     case 'confirm': {
-      if (st.step !== 'book' || !st.data.time) return restart(ctx);
-      const r = await book(ctx.storeId, memberId, st.data);
-      if (r.reason === 'limit') {
-        await setState(ctx.storeId, ctx.userId, {});
-        return ctx.reply(quick(`มีนัดที่ยังไม่ถึงครบ ${MAX_OPEN_PER_MEMBER} นัดแล้ว ยกเลิกนัดเดิมใน "นัดของฉัน" ก่อนจองเพิ่ม`, MENU));
-      }
-      if (!r.ok) { delete st.data.time; return askTime(ctx, st); } // slot just taken → fresh choices
-      await setState(ctx.storeId, ctx.userId, {});
+      // Claim the summary atomically: of two quick taps (two webhooks) only one
+      // gets the state back; the other sees it already taken.
+      const claimed = (await q(
+        `UPDATE customer_line SET chat_state='{}'
+          WHERE store_id=$1 AND line_user_id=$2 AND state_expires_at > now()
+            AND chat_state->>'step'='book' AND chat_state->'data' ? 'time' RETURNING chat_state`,
+        [ctx.storeId, ctx.userId])).rows[0]?.chat_state;
+      if (!claimed) return ctx.reply(quick('รายการนี้ทำไปแล้ว ดูได้ที่ "นัดของฉัน"', MENU));
+      const r = await book(ctx.storeId, memberId, claimed.data);
+      if (r.reason === 'limit') return ctx.reply(quick(`มีนัดที่ยังไม่ถึงครบ ${MAX_OPEN_PER_MEMBER} นัดแล้ว ยกเลิกนัดเดิมใน "นัดของฉัน" ก่อนจองเพิ่ม`, MENU));
+      if (!r.ok) { delete claimed.data.time; return askTime(ctx, claimed); } // slot just taken → fresh choices
       if (r.approval) {
         await notifyStaff(ctx, r.appt.location_id, requestMessage(r.appt), `appt:${r.appt.id}:request`);
         return ctx.reply(quick(`ส่งคำขอแล้ว ⏳ ร้านจะยืนยันภายใน ${r.minutes} นาที\n${apptLine(r.appt)}`, MENU));
@@ -481,14 +507,16 @@ export async function tick() {
       `UPDATE appointment SET status='expired', decided_at=now()
         WHERE status='pending' AND expires_at <= now() RETURNING id, store_id`)).rows;
     for (const e of expired) await d.audit(null, e.store_id, 'appointment_expired', 'appointment', e.id, null);
-    // Outcomes the customer has not been told yet (new expiries + failed pushes).
-    // ponytail: retried every tick for 1 h after the decision, then given up
-    // (customer blocked the OA / quota spent); "นัดของฉัน" still shows it.
+    // Outcomes the customer has not been told yet (new expiries + failed
+    // pushes whose backoff is due), only for stores with LINE booking on.
+    // After the last backoff step "นัดของฉัน" is the customer's fallback.
     const untold = (await q(
-      `SELECT id, store_id FROM appointment
-        WHERE status IN ('confirmed','rejected','expired') AND decided_at IS NOT NULL
-          AND notified_status IS DISTINCT FROM status AND member_id IS NOT NULL
-          AND decided_at > now() - interval '1 hour' ORDER BY id LIMIT 50`)).rows;
+      `SELECT a.id, a.store_id FROM appointment a
+         JOIN store_settings ss ON ss.store_id = a.store_id AND (ss.features->>'line_booking')::boolean IS TRUE
+        WHERE ${OUTCOME_SQL.replace(/\b(status|decided_by)\b/g, 'a.$1')} AND a.decided_at IS NOT NULL
+          AND a.notified_status IS DISTINCT FROM a.status AND a.member_id IS NOT NULL
+          AND a.notify_attempts < $1 AND (a.notify_next_at IS NULL OR a.notify_next_at <= now())
+        ORDER BY a.id LIMIT 50`, [RETRY_BACKOFF_MIN.length])).rows;
     for (const u of untold) await notifyOutcome(u.store_id, u.id);
     // Remind once, only bookings made before the reminder window opened.
     const due = (await q(
@@ -503,7 +531,7 @@ export async function tick() {
       const appt = await apptView(r.store_id, r.id);
       const sent = await pushCustomer(r.store_id, appt, `⏰ เตือนนัดวันนี้\n${apptLine(appt)}`, `appt:${r.id}:remind`);
       // Release the claim so the next tick retries; the retry key stops duplicates.
-      if (!sent) await q('UPDATE appointment SET reminded_at=NULL WHERE id=$1 AND starts_at > now()', [r.id]);
+      if (sent === 'retry') await q('UPDATE appointment SET reminded_at=NULL WHERE id=$1 AND starts_at > now()', [r.id]);
     }
   } finally { ticking = false; }
 }
@@ -539,11 +567,16 @@ for (const decision of ['confirm', 'reject']) {
 router.post('/appointments/:id/cancel', async (req, res) => {
   const row = (await q(
     `UPDATE appointment SET status='cancelled', decided_by=$3, decided_at=now()
-      WHERE id=$1 AND store_id=$2 AND status IN ('pending','confirmed') RETURNING id`,
+      WHERE id=$1 AND store_id=$2 AND status IN ('pending','confirmed') RETURNING id, location_id`,
     [Number(req.params.id), req.user.storeId, req.user.id])).rows[0];
   if (!row) return res.status(409).json({ error: 'not_cancellable' });
   await d.audit(req.user.id, req.user.storeId, 'appointment_cancelled', 'appointment', row.id, { via: 'staff' });
-  res.json(await apptView(req.user.storeId, row.id));
+  await notifyOutcome(req.user.storeId, row.id); // customer, via the shop OA (retried by the tick)
+  const a = await apptView(req.user.storeId, row.id);
+  const loc = (await bookableLocations(req.user.storeId)).find((l) => l.id === row.location_id);
+  if (loc?.notify_staff) await notifyStaff({ storeId: req.user.storeId, staffPush: d.staffPush }, row.location_id,
+    { type: 'text', text: `❌ ร้านยกเลิกนัด (โดย ${req.user.name})\n${apptLine(a)}\nลูกค้า ${a.customer_name || '-'}` }, `appt:${row.id}:shop_cancelled`);
+  res.json(a);
 });
 
 router.get('/booking/settings', owner, async (req, res) => {
@@ -653,22 +686,37 @@ router.post('/crm/push', owner, async (req, res) => {
   if (!cfg?.token) return res.status(409).json({ error: 'line_not_configured' });
   const client = createLineClient({ accessToken: cfg.token });
   let sent = 0; let failed = null;
-  for (let i = 0; i < to.length && !failed; i += 500) {
-    // Claim first: a concurrent duplicate request claims nobody and sends nothing.
-    const chunk = (await q(
-      `INSERT INTO crm_push_recipient (store_id, idem_key, line_user_id)
-       SELECT $1, $2, u FROM unnest($3::text[]) u ON CONFLICT DO NOTHING RETURNING line_user_id`,
-      [storeId, key, to.slice(i, i + 500)])).rows.map((r) => r.line_user_id).sort();
-    if (!chunk.length) continue;
+  // A batch keeps its id (= LINE retry key) across retries: a failed batch is
+  // re-sent as the same batch, so if the first call did land LINE drops it,
+  // whatever else was claimed meanwhile. Someone who withdrew consent since is
+  // released from the batch first.
+  await q(`DELETE FROM crm_push_recipient WHERE store_id=$1 AND idem_key=$2 AND failed AND NOT (line_user_id = ANY($3::text[]))`, [storeId, key, to]);
+  const send = async (batchId, ids) => {
     try {
-      await client.multicast(chunk, [{ type: 'text', text }], retryKeyFor(`promo:${storeId}:${key}:${chunk.join(',')}`));
-      sent += chunk.length;
+      await client.multicast(ids, [{ type: 'text', text }], retryKeyFor(`promo:${storeId}:${key}:${batchId}`));
+      sent += ids.length;
     } catch (e) {
-      // Release this batch so a retry with the same key sends it; the LINE
-      // retry key (same ids) drops it if the first call did land.
-      await q('DELETE FROM crm_push_recipient WHERE store_id=$1 AND idem_key=$2 AND line_user_id = ANY($3::text[])', [storeId, key, chunk]);
+      await q('UPDATE crm_push_recipient SET failed=true WHERE store_id=$1 AND idem_key=$2 AND batch_id=$3', [storeId, key, batchId]);
       failed = e.message;
     }
+  };
+  for (const { batch_id } of (await q(
+    'SELECT DISTINCT batch_id FROM crm_push_recipient WHERE store_id=$1 AND idem_key=$2 AND failed', [storeId, key])).rows) {
+    if (failed) break;
+    // Claim the retry: a concurrent duplicate request gets no rows.
+    const ids = (await q(
+      'UPDATE crm_push_recipient SET failed=false WHERE store_id=$1 AND idem_key=$2 AND batch_id=$3 AND failed RETURNING line_user_id',
+      [storeId, key, batch_id])).rows.map((r) => r.line_user_id);
+    if (ids.length) await send(batch_id, ids);
+  }
+  for (let i = 0; i < to.length && !failed; i += 500) {
+    // Claim first: a concurrent duplicate request claims nobody and sends nothing.
+    const batchId = randomUUID();
+    const ids = (await q(
+      `INSERT INTO crm_push_recipient (store_id, idem_key, line_user_id, batch_id)
+       SELECT $1, $2, u, $4 FROM unnest($3::text[]) u ON CONFLICT DO NOTHING RETURNING line_user_id`,
+      [storeId, key, to.slice(i, i + 500), batchId])).rows.map((r) => r.line_user_id);
+    if (ids.length) await send(batchId, ids);
   }
   await d.audit(req.user.id, storeId, 'crm_push', 'store', storeId, { recipients: to.length, sent, idempotency_key: key, service_id: b.service_id ?? null, failed });
   if (failed) return res.status(502).json({ error: 'line_push_failed', recipients: to.length, sent });

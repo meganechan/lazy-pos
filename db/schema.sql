@@ -469,3 +469,10 @@ END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS marketing_consent_append_only ON marketing_consent;
 CREATE TRIGGER marketing_consent_append_only BEFORE UPDATE OR DELETE ON marketing_consent
   FOR EACH ROW EXECUTE FUNCTION marketing_consent_append_only();
+
+-- §CRM-1 review round 2 (2026-12-18): outcome notice backoff (1, 5, 15, 60
+-- min, then give up) and promo batches that keep their LINE retry key.
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notify_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notify_next_at TIMESTAMPTZ;
+ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS batch_id TEXT;
+ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS failed BOOLEAN NOT NULL DEFAULT FALSE;

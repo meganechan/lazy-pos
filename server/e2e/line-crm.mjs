@@ -10,17 +10,20 @@ import { startServer } from './harness.mjs';
 
 // ---- fake LINE Messaging API: records every call ----
 const calls = [];
-// failOnce: 'push:<to>' or 'multicast' → the next such call answers 500 once.
-const failOnce = new Set();
+// failOnce: 'push:<to>' or 'multicast' → the next such call fails once
+// (500, or the status given with failOnce.set(key, status)).
+const failOnce = new Map();
+failOnce.add = (k) => failOnce.set(k, 500);
 const fake = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
     const b = body ? JSON.parse(body) : null;
     const k = req.url === '/v2/bot/message/push' ? `push:${b.to}` : req.url === '/v2/bot/message/multicast' ? 'multicast' : null;
-    const fail = k && failOnce.delete(k);
-    calls.push({ path: req.url, auth: req.headers.authorization, body: b, failed: !!fail });
-    res.statusCode = fail ? 500 : 200;
+    const fail = k && failOnce.get(k);
+    if (fail) failOnce.delete(k);
+    calls.push({ path: req.url, auth: req.headers.authorization, body: b, failed: !!fail, retryKey: req.headers['x-line-retry-key'] });
+    res.statusCode = fail || 200;
     res.setHeader('content-type', 'application/json');
     res.end('{}');
   });
@@ -196,8 +199,14 @@ try {
     // Guard is the UPDATE itself, not the tick: refused even before the tick runs.
     const late = await request(`/api/appointments/${id}/confirm`, {});
     assert.equal(late.status, 409); assert.equal(late.body.error, 'expired');
+    for (let i = 0; i < 30 && !calls.some((c) => c.failed && c.body?.to === user(5)); i++) await sleep(100);
+    // Failed once → backoff 1 min: the next ticks must not retry yet.
+    await sleep(600);
+    const after1 = (await db.query('SELECT status, notified_status, notify_attempts, notify_next_at > now() + interval \'50 seconds\' AS later FROM appointment WHERE id=$1', [id])).rows[0];
+    assert.deepEqual(after1, { status: 'expired', notified_status: null, notify_attempts: 1, later: true });
+    assert.equal(pushesTo(user(5)).length, 0);
+    await db.query('UPDATE appointment SET notify_next_at=now() WHERE id=$1', [id]); // backoff elapsed
     for (let i = 0; i < 30 && !pushesTo(user(5)).length; i++) await sleep(100);
-    assert.equal((await db.query('SELECT status FROM appointment WHERE id=$1', [id])).rows[0].status, 'expired');
     await sleep(500);
     const p = pushesTo(user(5));
     assert.equal(p.length, 1);
@@ -248,8 +257,11 @@ try {
     failOnce.add('multicast');
     const fail = await request('/api/crm/push', { text: 'โปรเดือนนี้', idempotency_key: 'promo-0002' });
     assert.equal(fail.status, 502); assert.equal(fail.body.sent, 0);
+    const failedKey = calls.filter((c) => c.path === '/v2/bot/message/multicast' && c.failed).at(-1).retryKey;
     const before = calls.length;
     assert.equal((await request('/api/crm/push', { text: 'โปรเดือนนี้', idempotency_key: 'promo-0002' })).body.sent, 4);
+    // The failed batch is re-sent as the same batch: same LINE retry key.
+    assert.equal(calls.slice(before).find((c) => c.path === '/v2/bot/message/multicast').retryKey, failedKey);
     // Double click / client retry with the same key: nobody gets it twice, even concurrently.
     const again = await Promise.all([1, 2].map(() => request('/api/crm/push', { text: 'โปรเดือนนี้', idempotency_key: 'promo-0002' })));
     assert.deepEqual(again.map((r) => r.body.sent), [0, 0]);
@@ -327,6 +339,59 @@ try {
     const a = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='confirmed'", [user(7)])).rows[0];
     assert.equal(a.staff_user_id, staff[1].id);
     await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [] }] });
+  });
+
+  test('redelivered webhook event (same webhookEventId) is handled once', async () => {
+    const e = { ...postback(user(1), 'a=mine'), webhookEventId: '01HREDELIVERY0000000000001' };
+    const before = calls.length;
+    assert.equal(await hook([e]), 200);
+    assert.equal(await hook([{ ...e, deliveryContext: { isRedelivery: true } }]), 200);
+    assert.equal(calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply').length, 1);
+  });
+
+  test('two quick confirm taps (two webhooks): one booking, second told it is done', async () => {
+    await register(user(8), 'เอช');
+    await toConfirm(user(8), second.id, 0, '13:00');
+    const e1 = postback(user(8), 'a=confirm'); const e2 = postback(user(8), 'a=confirm');
+    const before = calls.length;
+    await Promise.all([hook([e1]), hook([e2])]);
+    const replies = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply').map((c) => c.body.messages[0].text);
+    assert.equal(replies.filter((t) => /ส่งคำขอแล้ว/.test(t)).length, 1, replies.join(' | '));
+    assert.equal(replies.filter((t) => /ทำไปแล้ว/.test(t)).length, 1, replies.join(' | '));
+    const n = (await db.query('SELECT count(*)::int n FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1', [user(8)])).rows[0].n;
+    assert.equal(n, 1);
+  });
+
+  test('shop cancels on the iPad: customer told via shop OA, staff group told', async () => {
+    const id = (await db.query("SELECT a.id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status IN ('pending','confirmed')", [user(8)])).rows[0].id;
+    const r = await request(`/api/appointments/${id}/cancel`, {});
+    assert.equal(r.status, 200); assert.equal(r.body.status, 'cancelled');
+    const p = pushesTo(user(8)).filter((c) => /ร้านยกเลิกนัด/.test(c.body.messages[0].text));
+    assert.equal(p.length, 1); assert.equal(p[0].auth, `Bearer ${TOKEN}`);
+    assert.equal(groupPush('Cstaff2', new RegExp(`ร้านยกเลิกนัด .*\n#${id} `)).length, 1);
+    // A customer's own cancel is not echoed back to them.
+    assert.equal(pushesTo(user(1)).filter((c) => /ร้านยกเลิกนัด/.test(c.body.messages[0].text)).length, 0);
+  });
+
+  test('outcome retries: 403 stops at once; feature off pauses retries', async () => {
+    await toConfirm(user(8), second.id, 0, '14:30');
+    await say(postback(user(8), 'a=confirm'));
+    const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
+    failOnce.set(`push:${user(8)}`, 403); // token revoked
+    assert.equal((await request(`/api/appointments/${id}/confirm`, {})).status, 200);
+    const row = (await db.query('SELECT notified_status, notify_attempts FROM appointment WHERE id=$1', [id])).rows[0];
+    assert.deepEqual(row, { notified_status: null, notify_attempts: 4 }); // given up, no retry
+    await db.query('UPDATE appointment SET notify_next_at=now() WHERE id=$1', [id]);
+    await sleep(600);
+    assert.equal(pushesTo(user(8)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 0);
+    // Feature off: a due retry waits; feature back on: it goes out.
+    await db.query('UPDATE appointment SET notify_attempts=1, notify_next_at=now() WHERE id=$1', [id]);
+    await put('/api/platform/features', { features: { line_booking: false } });
+    await sleep(600);
+    assert.equal(pushesTo(user(8)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 0);
+    await put('/api/platform/features', { features: { line_booking: true } });
+    for (let i = 0; i < 30 && !pushesTo(user(8)).some((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)); i++) await sleep(100);
+    assert.equal(pushesTo(user(8)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 1);
   });
 
   test('per-branch toggle off: direct booking posts nothing to the group', async () => {

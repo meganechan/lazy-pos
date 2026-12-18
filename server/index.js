@@ -2532,7 +2532,7 @@ const BIND_CODE_TTL_MIN = 15;
 // ponytail: platform-wide env knob, not an owner setting (an owner could raise
 // their own cap and drain everyone); per-store override when a paid plan exists.
 const STAFF_STORE_PUSH_CAP = Number(process.env.LINE_STAFF_STORE_PUSH_CAP) || 150;
-crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id) });
+crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id), staffPush: (...a) => staffPush(...a) });
 
 async function ensureDefaultLocations(query) {
   await query(`INSERT INTO location (store_id, name, is_default)
