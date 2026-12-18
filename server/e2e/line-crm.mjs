@@ -506,7 +506,8 @@ try {
   });
 
   test('outcome retries: 403 stops at once; feature off pauses retries', async () => {
-    await toConfirm(user(8), second.id, 0, '14:30');
+    const card = await toTime(user(8), second.id, 0);
+    await say(postback(user(8), `a=time&t=${cardTimes(card).at(-1)}`)); // any free time
     await say(postback(user(8), 'a=confirm'));
     const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
     failOnce.set(`push:${user(8)}`, 403); // token revoked
