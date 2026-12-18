@@ -387,7 +387,13 @@ try {
     const load = async (id) => (await db.query("SELECT count(*)::int n FROM appointment WHERE staff_user_id=$1 AND starts_at::date=$2::date AND status IN ('pending','confirmed')", [id, DAY])).rows[0].n;
     const [l0, l1] = [await load(staff[0].id), await load(staff[1].id)];
     await register(user(9), 'ไอ');
-    await toConfirm(user(9), mainLoc.id, 0, '16:30');
+    // A time both technicians are free, so only the load decides.
+    const t0 = cardTimes(await toTime(user(9), mainLoc.id, staff[0].id));
+    const t1 = cardTimes(await say(postback(user(9), `a=staff&id=${staff[1].id}`)));
+    const both = t0.find((t) => t1.includes(t));
+    assert.ok(both);
+    await say(postback(user(9), 'a=staff&id=0'));
+    await say(postback(user(9), `a=time&t=${both}`));
     await say(postback(user(9), 'a=confirm'));
     const got = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 ORDER BY a.id DESC LIMIT 1", [user(9)])).rows[0].staff_user_id;
     assert.equal(got, l0 <= l1 ? staff[0].id : staff[1].id);
