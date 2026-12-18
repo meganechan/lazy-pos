@@ -19,6 +19,7 @@ import { createBeamBoltAdapter } from './adapters/beamBolt.js';
 import { createLineAdapter, createLineClient, verifyLineSignature, retryKeyFor } from './adapters/line.js';
 import { secretBox } from './secret-box.js';
 import * as lineHooks from './line-hooks.js';
+import { crm } from './crm.js';
 import {
   businessClock, morningPostDue, autoCheckoutDue, parseCommand, pickLocation,
   morningPostMessage, chooseLocationMessage, summaryText, validHhmm,
@@ -741,6 +742,8 @@ app.post('/api/webhooks/beam', async (req, res) => {
 
 // ---- AUTH GATE: everything below /api/* requires a valid session ----
 app.use('/api', requireAuth);
+// §CRM-1 appointments / booking settings / CRM (server/crm.js), staff session required.
+app.use('/api', crm.router);
 
 // Logout — destroy current session.
 app.post('/api/auth/logout', async (req, res) => {
@@ -2529,6 +2532,7 @@ const BIND_CODE_TTL_MIN = 15;
 // ponytail: platform-wide env knob, not an owner setting (an owner could raise
 // their own cap and drain everyone); per-store override when a paid plan exists.
 const STAFF_STORE_PUSH_CAP = Number(process.env.LINE_STAFF_STORE_PUSH_CAP) || 150;
+crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id), staffPush: (...a) => staffPush(...a) });
 
 async function ensureDefaultLocations(query) {
   await query(`INSERT INTO location (store_id, name, is_default)
@@ -3100,4 +3104,6 @@ withRetry(bootstrap).then(() => {
   app.listen(PORT, () => console.log(`[lazy-pos] listening on :${PORT}`));
   const tickMs = Number(process.env.LINE_TICK_MS) || 60_000;
   setInterval(() => lineTick().catch((e) => console.error('[line tick]', e.message)), tickMs).unref();
+  // Own knob: tests that speed up LINE_TICK_MS don't also run the CRM queries every tick.
+  setInterval(() => crm.tick().catch((e) => console.error('[crm tick]', e.message)), Number(process.env.CRM_TICK_MS) || 60_000).unref();
 }).catch(e => { console.error(e); process.exit(1); });

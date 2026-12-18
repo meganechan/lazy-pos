@@ -360,3 +360,119 @@ CREATE TABLE IF NOT EXISTS line_push_usage_store (
 -- §LINE-5 New-bill notice to the staff group, opt-in per store under the
 -- line_notify feature: {"new_ticket": false}.
 ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS notify JSONB NOT NULL DEFAULT '{}';
+
+-- §CRM-1 Customer LINE booking + CRM on the store's own LINE OA (desk
+-- lazy-pos-crm). All idempotent; nothing here alters tables owned elsewhere.
+--
+-- Verified LINE user of the store OA ↔ member. line_user_id only ever comes
+-- from a webhook whose signature matched that store's channel secret (it is
+-- per provider, so the same person has another id on the owo staff OA — not
+-- merged on purpose). member.line_user_id (staff-editable) is NOT identity.
+CREATE TABLE IF NOT EXISTS customer_line (
+  store_id         INTEGER NOT NULL REFERENCES store(id),
+  line_user_id     TEXT NOT NULL,
+  member_id        INTEGER REFERENCES member(id),
+  chat_state       JSONB NOT NULL DEFAULT '{}',   -- {step, intent, data}; ignored after state_expires_at
+  state_expires_at TIMESTAMPTZ,
+  pdpa_ack_at      TIMESTAMPTZ,                   -- privacy notice shown + registration completed
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, line_user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS customer_line_member_uniq ON customer_line(member_id) WHERE member_id IS NOT NULL;
+
+-- Marketing consent history (append-only): the latest row per member decides.
+CREATE TABLE IF NOT EXISTS marketing_consent (
+  id         SERIAL PRIMARY KEY,
+  store_id   INTEGER NOT NULL REFERENCES store(id),
+  member_id  INTEGER NOT NULL REFERENCES member(id),
+  granted    BOOLEAN NOT NULL,
+  source     TEXT NOT NULL,                       -- line_register | line_chat
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS marketing_consent_member ON marketing_consent(member_id, id DESC);
+
+-- Booking mode per location (row missing = direct, 30 min).
+CREATE TABLE IF NOT EXISTS location_booking (
+  location_id      INTEGER PRIMARY KEY REFERENCES location(id),
+  store_id         INTEGER NOT NULL REFERENCES store(id),
+  mode             TEXT NOT NULL DEFAULT 'direct' CHECK (mode IN ('direct','approval')),
+  approval_minutes INTEGER NOT NULL DEFAULT 30 CHECK (approval_minutes BETWEEN 5 AND 1440)
+);
+
+-- Notify the branch's staff group of direct bookings and customer cancels
+-- (approval requests always post). Default on (Tony 2026-12-18). Each group
+-- push counts once per group member against the shared owo 300/month quota.
+ALTER TABLE location_booking ADD COLUMN IF NOT EXISTS notify_staff BOOLEAN NOT NULL DEFAULT TRUE;
+
+CREATE TABLE IF NOT EXISTS store_crm (
+  store_id       INTEGER PRIMARY KEY REFERENCES store(id),
+  baht_per_point INTEGER NOT NULL DEFAULT 100 CHECK (baht_per_point > 0),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Appointments. A slot is held by confirmed rows and by pending rows until
+-- expires_at. No-double-booking is enforced in one transaction under a
+-- per-store advisory lock (server/crm.js book()), not by a btree_gist
+-- exclusion constraint (needs an extension the managed DB user may lack).
+-- Status changes are single conditional UPDATEs (pending → one outcome, once).
+CREATE TABLE IF NOT EXISTS appointment (
+  id            SERIAL PRIMARY KEY,
+  store_id      INTEGER NOT NULL REFERENCES store(id),
+  location_id   INTEGER NOT NULL REFERENCES location(id),
+  member_id     INTEGER REFERENCES member(id),
+  service_id    INTEGER REFERENCES service(id),
+  staff_user_id INTEGER NOT NULL REFERENCES app_user(id),
+  starts_at     TIMESTAMPTZ NOT NULL,
+  ends_at       TIMESTAMPTZ NOT NULL CHECK (ends_at > starts_at),
+  status        TEXT NOT NULL CHECK (status IN ('pending','confirmed','rejected','expired','cancelled')),
+  source        TEXT NOT NULL DEFAULT 'line',
+  expires_at    TIMESTAMPTZ,
+  decided_by    INTEGER REFERENCES app_user(id),
+  decided_at    TIMESTAMPTZ,
+  reminded_at   TIMESTAMPTZ,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS appointment_store_time ON appointment(store_id, starts_at);
+CREATE INDEX IF NOT EXISTS appointment_pending ON appointment(expires_at) WHERE status='pending';
+
+-- §CRM-1 review round 1 (2026-12-18).
+-- Which outcome (confirmed/rejected/expired) the customer has been told; the
+-- tick retries until it matches status (release-and-retry like reminders).
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notified_status TEXT;
+
+-- Staff who take bookings at a branch (owner picks). No rows for a branch =
+-- every active staff is bookable there.
+CREATE TABLE IF NOT EXISTS staff_location (
+  store_id    INTEGER NOT NULL REFERENCES store(id),
+  user_id     INTEGER NOT NULL REFERENCES app_user(id),
+  location_id INTEGER NOT NULL REFERENCES location(id),
+  PRIMARY KEY (location_id, user_id)
+);
+
+-- Promotion recipients claimed per client idempotency key: a resend with the
+-- same key never reaches someone twice.
+CREATE TABLE IF NOT EXISTS crm_push_recipient (
+  store_id     INTEGER NOT NULL REFERENCES store(id),
+  idem_key     TEXT NOT NULL,
+  line_user_id TEXT NOT NULL,
+  sent_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (store_id, idem_key, line_user_id)
+);
+
+-- marketing_consent is append-only in the database, not just in code.
+-- (A PDPA erasure request is a deliberate DBA step: disable this trigger,
+-- delete the member's rows, re-enable.)
+CREATE OR REPLACE FUNCTION marketing_consent_append_only() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'marketing_consent is append-only';
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS marketing_consent_append_only ON marketing_consent;
+CREATE TRIGGER marketing_consent_append_only BEFORE UPDATE OR DELETE ON marketing_consent
+  FOR EACH ROW EXECUTE FUNCTION marketing_consent_append_only();
+
+-- §CRM-1 review round 2 (2026-12-18): outcome notice backoff (1, 5, 15, 60
+-- min, then give up) and promo batches that keep their LINE retry key.
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notify_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notify_next_at TIMESTAMPTZ;
+ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS batch_id TEXT;
+ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS failed BOOLEAN NOT NULL DEFAULT FALSE;

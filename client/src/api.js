@@ -193,6 +193,14 @@ export const api = {
   checkIn: (userId) => j('/api/attendance/check-in', { method: 'POST', body: JSON.stringify(userId ? { user_id: userId } : {}) }),
   checkOut: (userId) => j('/api/attendance/check-out', { method: 'POST', body: JSON.stringify(userId ? { user_id: userId } : {}) }),
 
+  /* ── §CRM-1 appointments, booking settings, customer LINE OA, promotions ── */
+  appointments: (date) => j('/api/appointments?date=' + encodeURIComponent(date)),
+  appointmentAction: (id, action) => j(`/api/appointments/${id}/${action}`, { method: 'POST' }),
+  bookingSettings: () => j('/api/booking/settings'),
+  updateBookingSettings: (body) => j('/api/booking/settings', { method: 'PUT', body: JSON.stringify(body) }),
+  updateCustomerLine: (body) => j('/api/platform/line', { method: 'PUT', body: JSON.stringify(body) }),
+  crmPush: (body) => j('/api/crm/push', { method: 'POST', body: JSON.stringify(body) }),
+
   /* ── technician queue + assignment + start ── */
   queue: () => j('/api/queue'),
   assignTech: (id, assigned_user_id) => j(`/api/tickets/${id}/assign`, { method: 'PUT', body: JSON.stringify({ assigned_user_id }) }),

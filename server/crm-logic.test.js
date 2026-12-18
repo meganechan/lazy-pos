@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { freeSlots, openWindow, inHorizon, pointsFor, normalizePhone, parseDecision, quick, pb, requestMessage, instantOf } from './crm-logic.js';
+
+// RM main: daily 11:00 (close varies → null), closed Wednesday.
+const main = { id: 1, active: true, closed_dates: ['2026-12-31'],
+  hours: Object.fromEntries([0, 1, 2, 4, 5, 6].map((d) => [String(d), { open: '11:00', close: null }])) };
+const early = new Date('2026-12-01T00:00:00Z');
+
+test('open window: null close = 20:00, Wednesday and closed dates closed', () => {
+  assert.deepEqual(openWindow(main, '2026-12-18'), { open: 660, close: 1200 });
+  assert.equal(openWindow(main, '2026-12-23'), null); // Wednesday
+  assert.equal(openWindow(main, '2026-12-31'), null);
+  assert.deepEqual(openWindow({ ...main, hours: { 5: { open: '10:00', close: '12:00' } } }, '2026-12-18'), { open: 600, close: 720 });
+});
+
+test('slots: 15-min grid, service fits before close', () => {
+  const s = freeSlots({ loc: main, date: '2026-12-18', durationMin: 60, staffIds: [7], busy: [], now: early });
+  assert.equal(s[0].time, '11:00');
+  assert.equal(s.at(-1).time, '19:00');
+  assert.equal(s.length, (19 - 11) * 4 + 1);
+  assert.equal(s[0].startsAt.toISOString(), '2026-12-18T04:00:00.000Z');
+});
+
+test('slots: busy staff blocks overlapping starts only; other staff stays free', () => {
+  const busy = [{ staff_user_id: 7, starts_at: instantOf('2026-12-18', '12:00'), ends_at: instantOf('2026-12-18', '13:00') }];
+  const one = freeSlots({ loc: main, date: '2026-12-18', durationMin: 30, staffIds: [7], busy, now: early }).map((x) => x.time);
+  assert.ok(one.includes('11:30'));   // ends 12:00 exactly → ok
+  assert.ok(!one.includes('11:45'));  // overlaps 12:00
+  assert.ok(!one.includes('12:45'));
+  assert.ok(one.includes('13:00'));
+  const two = freeSlots({ loc: main, date: '2026-12-18', durationMin: 30, staffIds: [7, 8], busy, now: early });
+  assert.deepEqual(two.find((x) => x.time === '12:00').staffIds, [8]);
+});
+
+test('slots: nothing in the past or inside the 30-min lead', () => {
+  const now = new Date('2026-12-18T07:10:00Z'); // 14:10 Bangkok
+  const s = freeSlots({ loc: main, date: '2026-12-18', durationMin: 30, staffIds: [7], busy: [], now });
+  assert.equal(s[0].time, '14:45');
+  assert.deepEqual(freeSlots({ loc: main, date: '2026-12-23', durationMin: 30, staffIds: [7], busy: [], now: early }), []);
+  assert.deepEqual(freeSlots({ loc: main, date: '2026-12-18', durationMin: 30, staffIds: [], busy: [], now: early }), []);
+});
+
+test('horizon: today .. +14 days', () => {
+  assert.ok(inHorizon('2026-12-17', '2026-12-17'));
+  assert.ok(inHorizon('2026-12-31', '2026-12-17'));
+  assert.ok(!inHorizon('2027-01-01', '2026-12-17'));
+  assert.ok(!inHorizon('2026-12-16', '2026-12-17'));
+  assert.ok(!inHorizon('nope', '2026-12-17'));
+});
+
+test('points: floor per bill, never negative', () => {
+  assert.equal(pointsFor(650, 100), 6);
+  assert.equal(pointsFor(99.99, 100), 0);
+  assert.equal(pointsFor(-5, 100), 0);
+});
+
+test('phone + staff decision parsing', () => {
+  assert.equal(normalizePhone('081-234-5678'), '0812345678');
+  assert.equal(normalizePhone('12345'), null);
+  assert.deepEqual(parseDecision('ยืนยัน #12'), { decision: 'confirm', id: 12 });
+  assert.deepEqual(parseDecision('ปฏิเสธ #3'), { decision: 'reject', id: 3 });
+  assert.equal(parseDecision('ยืนยัน 12'), null);
+});
+
+test('LINE limits: ≤13 quick replies, labels ≤20, template text ≤160', () => {
+  const m = quick('x', Array.from({ length: 20 }, (_, i) => pb('บริการยาวมากมากมากมากมาก ' + i, 'a=svc&id=' + i)));
+  assert.equal(m.quickReply.items.length, 13);
+  assert.ok(m.quickReply.items.every((i) => i.action.label.length <= 20));
+  const r = requestMessage({ id: 9, starts_at: '2026-12-18T05:00:00Z', expires_at: '2026-12-18T04:30:00Z', service_name: 'x'.repeat(200), customer_name: 'a', location_name: 'b' });
+  assert.ok(r.template.text.length <= 160);
+  assert.deepEqual(r.template.actions.map((a) => a.text), ['ยืนยัน #9', 'ปฏิเสธ #9']);
+});

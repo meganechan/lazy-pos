@@ -1,0 +1,14 @@
+{
+  "size": { "width": 2500, "height": 843 },
+  "selected": true,
+  "name": "lazy-pos customer menu",
+  "chatBarText": "เมนู",
+  "areas": [
+    { "bounds": { "x": 0, "y": 0, "width": 833, "height": 843 },
+      "action": { "type": "postback", "label": "จองคิว", "data": "a=book", "displayText": "จองคิว" } },
+    { "bounds": { "x": 833, "y": 0, "width": 834, "height": 843 },
+      "action": { "type": "postback", "label": "นัดของฉัน", "data": "a=mine", "displayText": "นัดของฉัน" } },
+    { "bounds": { "x": 1667, "y": 0, "width": 833, "height": 843 },
+      "action": { "type": "postback", "label": "แต้มของฉัน", "data": "a=points", "displayText": "แต้มของฉัน" } }
+  ]
+}
