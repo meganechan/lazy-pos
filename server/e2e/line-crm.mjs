@@ -25,7 +25,7 @@ const fake = http.createServer((req, res) => {
     calls.push({ path: req.url, auth: req.headers.authorization, body: b, failed: !!fail, retryKey: req.headers['x-line-retry-key'] });
     res.statusCode = fail || 200;
     res.setHeader('content-type', 'application/json');
-    res.end('{}');
+    res.end(req.url.startsWith('/v2/bot/profile/') ? JSON.stringify({ displayName: 'ชื่อไลน์ ' + req.url.slice(-2) }) : '{}');
   });
 });
 fake.listen(0, '127.0.0.1'); await once(fake, 'listening');
@@ -60,7 +60,7 @@ await request('/api/users', { name: 'ช่างบี', role: 'staff', pin: '4
 // Staff group of the approval branch on the owo bot (bound by the lazy-pos-line flow in real use).
 await db.query('INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,1,$2)', ['Cstaff2', second.id]);
 await db.query("INSERT INTO line_staff_group (group_id, store_id) VALUES ('Cstaff1',1)"); // store-wide → main branch
-const groupPush = (g, re) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === g && re.test(c.body.messages[0].text || ''));
+const groupPush = (g, re) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === g && re.test(c.body.messages[0].text || c.body.messages[0].template?.text || ''));
 const staff = (await db.query("SELECT id, name FROM app_user WHERE role='staff' ORDER BY id")).rows;
 assert.ok(staff.length >= 2);
 const svc = (await db.query("SELECT id, duration_min FROM service WHERE store_id=1 AND active AND NOT COALESCE(is_addon,false) ORDER BY id LIMIT 1")).rows[0];
@@ -88,30 +88,46 @@ async function say(e) {
 const qrData = (m) => (m.quickReply?.items || []).map((i) => i.action.data);
 const pushesTo = (uid) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === uid && !c.failed);
 
+const cardTimes = (m) => [...JSON.stringify(m).matchAll(/a=time&t=(\d\d:\d\d)/g)].map((x) => x[1]);
+const cardActions = (m) => [...JSON.stringify(m).matchAll(/"data":"(a=[^"]+)"/g)].map((x) => x[1]);
+
+// "สมัครสะสมแต้ม" without booking: name → phone → done (+ opt-in consent).
 async function register(uid, name, consent = '1') {
-  let m = await say(postback(uid, 'a=book'));
-  assert.match(m.text, /ชื่อเล่น/);
+  let m = await say(postback(uid, 'a=register'));
+  assert.match(m.text, /ขอชื่อ/);
+  assert.match(m.text, /เก็บชื่อ\/เบอร์\/LINE ID/); // PDPA shown before anything is saved
   m = await say(text(uid, name));
   assert.match(m.text, /เบอร์/);
   m = await say(text(uid, '081-234-5678'));
-  assert.match(m.text, /เก็บชื่อ เบอร์โทร และ LINE ID/); // PDPA notice
-  assert.deepEqual(qrData(m), ['a=consent&v=1', 'a=consent&v=0']);
-  return say(postback(uid, `a=consent&v=${consent}`));
+  assert.match(m.text, /สมัครสะสมแต้มแล้ว/);
+  assert.match(m.text, /เก็บชื่อ\/เบอร์\/LINE ID/); // short PDPA line
+  assert.ok(qrData(m).includes('a=consent&v=1'));
+  return consent === '1' ? say(postback(uid, 'a=consent&v=1')) : m;
+}
+// book → (branch) → service card → day → time card [→ pick staff] → time → summary
+async function toTime(uid, locId, staffId) {
+  const first = await say(postback(uid, 'a=book'));
+  assert.deepEqual(qrData(first), [`a=loc&id=${mainLoc.id}`, `a=loc&id=${second.id}`]);
+  const svcCard = await say(postback(uid, `a=loc&id=${locId}`));
+  assert.equal(svcCard.type, 'flex'); assert.equal(svcCard.contents.type, 'carousel');
+  const days = await say(postback(uid, `a=svc&id=${svc.id}`));
+  assert.ok(qrData(days).includes('a=ask'));
+  assert.ok(qrData(days).includes(`a=date&d=${DAY}`), JSON.stringify(qrData(days)));
+  let card = await say(postback(uid, `a=date&d=${DAY}`));
+  if (staffId) {
+    const picker = await say(postback(uid, 'a=pickstaff'));
+    assert.ok(qrData(picker).includes(`a=staff&id=${staffId}`), JSON.stringify(qrData(picker)));
+    card = await say(postback(uid, `a=staff&id=${staffId}`));
+  }
+  assert.equal(card.type, 'flex');
+  return card;
 }
 async function toConfirm(uid, locId, staffId, time) {
-  await say(postback(uid, 'a=book'));
-  await say(postback(uid, `a=loc&id=${locId}`));
-  await say(postback(uid, `a=svc&id=${svc.id}`));
-  await say(postback(uid, `a=staff&id=${staffId}`));
-  let slots = await say(postback(uid, 'a=date', { date: DAY }));
-  for (let i = 0; i < 5 && !qrData(slots).includes(`a=time&t=${time}`); i++) {
-    const more = qrData(slots).find((x) => x.startsWith('a=more'));
-    if (!more) break;
-    slots = await say(postback(uid, more));
-  }
-  assert.ok(qrData(slots).includes(`a=time&t=${time}`), JSON.stringify(qrData(slots)));
+  const card = await toTime(uid, locId, staffId);
+  assert.ok(cardTimes(card).includes(time), JSON.stringify(cardTimes(card)));
   const sum = await say(postback(uid, `a=time&t=${time}`));
   assert.deepEqual(qrData(sum), ['a=confirm', 'a=stop']);
+  return sum;
 }
 
 try {
@@ -125,35 +141,58 @@ try {
     assert.equal((await db.query('SELECT count(*)::int n FROM customer_line')).rows[0].n, 0);
   });
 
-  test('first contact registers (name, phone, PDPA + consent) then goes to booking', async () => {
-    const m = await register(user(1), 'แอน');
-    assert.deepEqual(qrData(m), [`a=loc&id=${mainLoc.id}`, `a=loc&id=${second.id}`]);
+  test('first booking: pick the time first, name asked only at the end (LINE name offered), consent opt-in after', async () => {
+    // Not a member yet: "นัดของฉัน" / "แต้มของฉัน" answer without forcing registration.
+    assert.match((await say(postback(user(1), 'a=mine'))).text, /ยังไม่มีนัด/);
+    const pts = await say(postback(user(1), 'a=points'));
+    assert.match(pts.text, /ยังไม่ได้เป็นสมาชิก/); assert.ok(qrData(pts).includes('a=register'));
+    const card = await toTime(user(1), mainLoc.id, 0);
+    const ask = await say(postback(user(1), `a=time&t=${cardTimes(card)[0]}`));
+    assert.match(ask.text, /ขอชื่อ/);
+    assert.deepEqual(qrData(ask), ['a=lname']); // "ใช้ชื่อ <LINE name>"
+    const phone = await say(postback(user(1), 'a=lname'));
+    assert.match(phone.text, /คุณชื่อไลน์ 01/);
+    const sum = await say(text(user(1), '081-234-5678'));
+    assert.match(sum.text, /สรุปนัด/); assert.match(sum.text, /เก็บชื่อ\/เบอร์\/LINE ID/);
+    assert.equal((await db.query('SELECT member_id FROM customer_line WHERE line_user_id=$1', [user(1)])).rows[0].member_id, null); // not yet
+    await say(postback(user(1), 'a=stop')); // changed their mind: still nobody registered
+    assert.equal((await db.query('SELECT member_id FROM customer_line WHERE line_user_id=$1', [user(1)])).rows[0].member_id, null);
+    // Register via "สมัครสะสมแต้ม" instead; consent is a separate opt-in.
+    await register(user(1), 'แอน');
     const row = (await db.query('SELECT cl.member_id, cl.pdpa_ack_at, m.name, m.phone FROM customer_line cl JOIN member m ON m.id=cl.member_id WHERE cl.line_user_id=$1', [user(1)])).rows[0];
     assert.equal(row.name, 'แอน'); assert.equal(row.phone, '0812345678'); assert.ok(row.pdpa_ack_at);
     const c = (await db.query('SELECT granted, source FROM marketing_consent WHERE member_id=$1', [row.member_id])).rows;
-    assert.deepEqual(c, [{ granted: true, source: 'line_register' }]);
-    // Known user skips registration.
-    assert.match((await say(postback(user(1), 'a=book'))).text, /สาขาไหน/);
+    assert.deepEqual(c, [{ granted: true, source: 'line_chat' }]);
   });
 
-  test('direct booking confirms; same slot is then gone', async () => {
+  test('time card: every free time in one card, morning/afternoon/evening, no paging', async () => {
+    const card = await toTime(user(1), mainLoc.id, 0);
+    const times = cardTimes(card);
+    assert.equal(times[0], '10:00'); assert.ok(times.includes('19:00')); // 10:00–20:00 grid, service fits
+    assert.ok(JSON.stringify(card).length < 30000);
+    assert.ok(cardActions(card).includes('a=pickstaff') && cardActions(card).includes('a=ask') && cardActions(card).includes('a=days'));
+    await say(postback(user(1), 'a=stop'));
+  });
+
+  test('no auto-confirm: booking waits; owner cannot confirm; a technician confirms; slot held meanwhile', async () => {
     await toConfirm(user(1), mainLoc.id, staff[0].id, '11:00');
     const m = await say(postback(user(1), 'a=confirm'));
-    assert.match(m.text, /จองแล้ว ✅/);
-    const a = (await db.query("SELECT status, staff_user_id FROM appointment WHERE location_id=$1", [mainLoc.id])).rows;
-    assert.deepEqual(a, [{ status: 'confirmed', staff_user_id: staff[0].id }]);
-    assert.equal(pushesTo(user(1)).length, 0); // reply only, no push
-    // Direct booking notice to the staff group (default on, Tony 2026-12-18).
-    const notice = groupPush('Cstaff1', /นัดใหม่/);
-    assert.equal(notice.length, 1);
-    assert.equal(notice[0].auth, 'Bearer owo-staff-token');
-    assert.match(notice[0].body.messages[0].text, /แอน/);
+    assert.match(m.text, /ส่งคำขอให้ร้านแล้ว/); assert.match(m.text, /ช่างจะยืนยันภายใน 30 นาที/);
+    const a = (await db.query("SELECT id, status, staff_user_id FROM appointment WHERE location_id=$1", [mainLoc.id])).rows;
+    assert.deepEqual(a.map((x) => [x.status, x.staff_user_id]), [['pending', staff[0].id]]);
+    // Request card to the staff group (main branch → store-wide group).
+    const card = groupPush('Cstaff1', /คำขอจอง/);
+    assert.equal(card.length, 1); assert.equal(card[0].auth, 'Bearer owo-staff-token');
+    assert.match(card[0].body.messages[0].template.text, /ชื่อไลน์ 01|แอน/);
+    // Owner (not a technician) cannot confirm; the technician does.
+    const own = await request(`/api/appointments/${a[0].id}/confirm`, {});
+    assert.equal(own.status, 409); assert.equal(own.body.error, 'not_technician');
+    assert.equal((await request(`/api/appointments/${a[0].id}/confirm`, { staff_user_id: staff[0].id })).status, 200);
+    assert.equal(pushesTo(user(1)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 1);
     await register(user(2), 'บี');
-    await say(postback(user(2), `a=loc&id=${mainLoc.id}`));
-    await say(postback(user(2), `a=svc&id=${svc.id}`));
-    await say(postback(user(2), `a=staff&id=${staff[0].id}`));
-    const slots = await say(postback(user(2), 'a=date', { date: DAY }));
-    assert.ok(!qrData(slots).includes('a=time&t=11:00'));
+    const t = await toTime(user(2), mainLoc.id, staff[0].id);
+    assert.ok(!cardTimes(t).includes('11:00'));
+    await say(postback(user(2), 'a=stop'));
   });
 
   test('two customers confirming the same staff + time at once: exactly one booking', async () => {
@@ -163,17 +202,24 @@ try {
     const e2 = postback(user(2), 'a=confirm'); const e3 = postback(user(3), 'a=confirm');
     const before = calls.length;
     await Promise.all([hook([e2]), hook([e3])]);
-    const replies = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply').map((c) => c.body.messages[0].text);
-    assert.equal(replies.filter((t) => /จองแล้ว/.test(t)).length, 1, replies.join(' | '));
-    const n = (await db.query("SELECT count(*)::int n FROM appointment WHERE staff_user_id=$1 AND status='confirmed'", [staff[1].id])).rows[0].n;
-    assert.equal(n, 1);
+    const raw = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply');
+    const replies = raw.map((c) => c.body.messages[0].text);
+    assert.equal(replies.filter((t) => /ส่งคำขอให้ร้านแล้ว/.test(t)).length, 1, replies.join(' | '));
+    // The loser: one reply (one reply token) carrying "just taken" + a fresh time card.
+    const lost = raw.find((c) => /เพิ่งมีคนจอง/.test(c.body.messages[0].text || ''));
+    assert.ok(lost, replies.join(' | '));
+    assert.equal(lost.body.messages.length, 2); assert.equal(lost.body.messages[1].type, 'flex');
+    assert.equal(raw.length, 2);
+    const won = (await db.query("SELECT id FROM appointment WHERE staff_user_id=$1 AND status='pending'", [staff[1].id])).rows;
+    assert.equal(won.length, 1);
+    assert.equal((await request(`/api/appointments/${won[0].id}/confirm`, { staff_user_id: staff[1].id })).status, 200);
   });
 
   test('approval location: pending, concurrent confirm/reject has one winner, customer pushed once', async () => {
     await register(user(4), 'ดี');
     await toConfirm(user(4), second.id, 0, '15:00');
     const m = await say(postback(user(4), 'a=confirm'));
-    assert.match(m.text, /ร้านจะยืนยันภายใน 30 นาที/);
+    assert.match(m.text, /ช่างจะยืนยันภายใน 30 นาที/);
     const a = (await db.query("SELECT id, status, expires_at FROM appointment WHERE location_id=$1", [second.id])).rows[0];
     assert.equal(a.status, 'pending'); assert.ok(a.expires_at > new Date());
     // Request card went to that branch's staff group through the owo bot, with message actions.
@@ -181,9 +227,10 @@ try {
     assert.equal(card.length, 1);
     assert.equal(card[0].auth, 'Bearer owo-staff-token');
     assert.deepEqual(card[0].body.messages[0].template.actions.map((x) => x.text), [`ยืนยัน #${a.id}`, `ปฏิเสธ #${a.id}`]);
-    const [c, r] = await Promise.all([request(`/api/appointments/${a.id}/confirm`, {}), request(`/api/appointments/${a.id}/reject`, {})]);
+    const tech = { staff_user_id: staff[0].id };
+    const [c, r] = await Promise.all([request(`/api/appointments/${a.id}/confirm`, tech), request(`/api/appointments/${a.id}/reject`, {})]);
     assert.deepEqual([c.status, r.status].sort(), [200, 409]);
-    assert.equal((await request(`/api/appointments/${a.id}/confirm`, {})).status, 409); // late double click
+    assert.equal((await request(`/api/appointments/${a.id}/confirm`, tech)).status, 409); // late double click
     const p = pushesTo(user(4));
     assert.equal(p.length, 1);
     assert.match(p[0].body.messages[0].text, c.status === 200 ? /ยืนยันนัดแล้ว/ : /ไม่สะดวก/);
@@ -299,12 +346,10 @@ try {
     await Promise.all([crm.handleStaffGroupEvent(ctx(staff[0]), msg(`ยืนยัน #${id}`)), crm.handleStaffGroupEvent(ctx(staff[1]), msg(`ปฏิเสธ #${id}`))]);
     assert.equal(replies.slice(-2).filter((t) => /แจ้งลูกค้าแล้ว/.test(t)).length, 1, replies.join(' | '));
     assert.equal(replies.slice(-2).filter((t) => /ตอบไปแล้ว/.test(t)).length, 1);
-    assert.equal(pushesTo(user(3)).filter((c) => /ยืนยันนัดแล้ว|ไม่สะดวก/.test(c.body.messages[0].text)).length, 1);
+    assert.equal(pushesTo(user(3)).filter((c) => /ยืนยันนัดแล้ว|ไม่สะดวก/.test(c.body.messages[0].text) && c.body.messages[0].text.includes(`#${id} `)).length, 1);
   });
 
-  test('approval branch always notifies; customer cancelling a pending request tells the group', async () => {
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: second.id, mode: 'approval', approval_minutes: 30, notify_staff: false }] })).status, 200);
-    assert.equal((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === second.id).notify_staff, true);
+  test('customer cancelling a pending request tells the group', async () => {
     await register(user(7), 'จี');
     await toConfirm(user(7), second.id, 0, '12:00');
     await say(postback(user(7), 'a=confirm'));
@@ -317,7 +362,7 @@ try {
     await register(user(6), 'เอฟ');
     for (const t of ['10:00', '10:30']) {
       await toConfirm(user(6), second.id, 0, t);
-      assert.match((await say(postback(user(6), 'a=confirm'))).text, /ส่งคำขอแล้ว/);
+      assert.match((await say(postback(user(6), 'a=confirm'))).text, /ส่งคำขอให้ร้านแล้ว/);
     }
     await toConfirm(user(6), second.id, 0, '11:30');
     assert.match((await say(postback(user(6), 'a=confirm'))).text, /ครบ 2 นัด/);
@@ -326,19 +371,115 @@ try {
   });
 
   test('staff picked per branch: only they are offered and booked there', async () => {
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [staff[1].id] }] })).status, 200);
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [999999] }] })).status, 400);
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [staff[1].id] }] })).status, 200);
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [999999] }] })).status, 400);
     assert.deepEqual((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === mainLoc.id).staff_ids, [staff[1].id]);
-    await say(postback(user(7), 'a=book'));
-    await say(postback(user(7), `a=loc&id=${mainLoc.id}`));
-    const picker = await say(postback(user(7), `a=svc&id=${svc.id}`));
+    await toTime(user(7), mainLoc.id, 0);
+    const picker = await say(postback(user(7), 'a=pickstaff'));
     assert.deepEqual(qrData(picker), ['a=staff&id=0', `a=staff&id=${staff[1].id}`]);
     assert.match((await say(postback(user(7), `a=staff&id=${staff[0].id}`))).text, /เริ่มใหม่/); // not offered here
     await toConfirm(user(7), mainLoc.id, 0, '19:00');
     await say(postback(user(7), 'a=confirm'));
-    const a = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='confirmed'", [user(7)])).rows[0];
+    const a = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='pending'", [user(7)])).rows[0];
     assert.equal(a.staff_user_id, staff[1].id);
-    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [] }] });
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [] }] });
+  });
+
+  test('anyone = least-booked technician; walk-in work today blocks that technician', async () => {
+    // staff[0] has more held bookings today+2 than staff[1]? Book "anyone" at a time both are free.
+    const load = async (id) => (await db.query("SELECT count(*)::int n FROM appointment WHERE staff_user_id=$1 AND starts_at::date=$2::date AND status IN ('pending','confirmed')", [id, DAY])).rows[0].n;
+    const [l0, l1] = [await load(staff[0].id), await load(staff[1].id)];
+    await register(user(9), 'ไอ');
+    // A time both technicians are free, so only the load decides.
+    const t0 = cardTimes(await toTime(user(9), mainLoc.id, staff[0].id));
+    const t1 = cardTimes(await say(postback(user(9), `a=staff&id=${staff[1].id}`)));
+    const both = t0.find((t) => t1.includes(t));
+    assert.ok(both);
+    await say(postback(user(9), 'a=staff&id=0'));
+    await say(postback(user(9), `a=time&t=${both}`));
+    await say(postback(user(9), 'a=confirm'));
+    const got = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 ORDER BY a.id DESC LIMIT 1", [user(9)])).rows[0].staff_user_id;
+    assert.equal(got, l0 <= l1 ? staff[0].id : staff[1].id);
+    // Today: a bill in progress on staff[1] for 4 h → staff[1] offers no time in that window.
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [staff[1].id] }] });
+    await db.query("INSERT INTO ticket (store_id, assigned_user_id, status, started_at, est_minutes, location_id) VALUES (1,$1,'in_progress',now(),240,$2)", [staff[1].id, mainLoc.id]);
+    const { rows: [{ hhmm }] } = await db.query("SELECT to_char(now() AT TIME ZONE 'Asia/Bangkok' + interval '1 hour', 'HH24:MI') hhmm");
+    await say(postback(user(9), 'a=book'));
+    await say(postback(user(9), `a=loc&id=${mainLoc.id}`));
+    await say(postback(user(9), `a=svc&id=${svc.id}`));
+    const todayCard = await say(postback(user(9), `a=date&d=${bkkDay(0)}`));
+    const blocked = cardTimes(todayCard).filter((t) => t > hhmm && t < hhmm.replace(/^\d\d/, (h) => String(Math.min(23, Number(h) + 2)).padStart(2, '0')));
+    assert.deepEqual(blocked, [], JSON.stringify(cardTimes(todayCard)));
+    await say(postback(user(9), 'a=stop'));
+    await db.query("UPDATE ticket SET status='closed', closed_at=now() WHERE assigned_user_id=$1 AND status='in_progress'", [staff[1].id]);
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [] }] });
+  });
+
+  test('no free time in the system → ask the shop: request to the staff group, confirmer takes it', async () => {
+    // A branch with no opening hours set (like RM before setup): no days → "ask the shop", not "no slots".
+    const bare = (await request('/api/locations', { name: 'สาขายังไม่ตั้งเวลา', hours: {} })).body;
+    await db.query('INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,1,$2)', ['Cstaff3', bare.id]);
+    await register(user(10), 'เจ');
+    await say(postback(user(10), 'a=book'));
+    await say(postback(user(10), `a=loc&id=${bare.id}`));
+    const none = await say(postback(user(10), `a=svc&id=${svc.id}`));
+    assert.doesNotMatch(none.text, /ไม่มีช่องว่าง/);
+    assert.match(none.text, /ส่งคำขอให้ร้าน/); assert.ok(qrData(none).includes('a=ask'));
+    const picker = await say(postback(user(10), 'a=ask'));
+    assert.equal(picker.quickReply.items[0].action.type, 'datetimepicker');
+    const sum = await say(postback(user(10), 'a=askat', { datetime: `${DAY}T15:00` }));
+    assert.match(sum.text, /ขอเวลา \(ร้านจะยืนยัน\)/); assert.deepEqual(qrData(sum), ['a=confirm', 'a=stop']);
+    const done = await say(postback(user(10), 'a=confirm'));
+    assert.match(done.text, /ส่งคำขอให้ร้านแล้ว/);
+    const a = (await db.query("SELECT id, status, staff_user_id, source FROM appointment WHERE location_id=$1", [bare.id])).rows[0];
+    assert.deepEqual({ status: a.status, staff: a.staff_user_id, source: a.source }, { status: 'pending', staff: null, source: 'line_request' });
+    assert.ok(calls.some((c) => c.body?.to === 'Cstaff3' && /ลูกค้าขอเวลา/.test(c.body.messages[0].template?.text || '')));
+    // A request holds nobody's slot; the technician confirming it takes it.
+    const own = await request(`/api/appointments/${a.id}/confirm`, {}); // owner, no technician picked
+    assert.equal(own.status, 409); assert.equal(own.body.error, 'not_technician');
+    assert.equal((await request(`/api/appointments/${a.id}/confirm`, { staff_user_id: staff[1].id })).status, 200);
+    assert.equal((await db.query('SELECT staff_user_id FROM appointment WHERE id=$1', [a.id])).rows[0].staff_user_id, staff[1].id);
+    assert.equal(pushesTo(user(10)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 1);
+    await request(`/api/locations/${bare.id}`, { active: false }, 'PUT');
+  });
+
+  test('ask the shop after picking a technician: request has no technician; a busy confirmer is refused, a free one takes it', async () => {
+    await register(user(11), 'เค');
+    // staff[0] already has a confirmed appointment 08:00–09:00 (before opening) on DAY.
+    const memberOther = (await db.query('SELECT member_id FROM customer_line WHERE line_user_id=$1', [user(1)])).rows[0].member_id;
+    await db.query(`INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source)
+      VALUES (1,$1,$2,$3,$4,($5::date + time '08:00') AT TIME ZONE 'Asia/Bangkok',($5::date + time '09:00') AT TIME ZONE 'Asia/Bangkok','confirmed','staff')`,
+      [mainLoc.id, memberOther, svc.id, staff[0].id, DAY]);
+    await toTime(user(11), mainLoc.id, staff[0].id); // picked staff[0] on the card
+    await say(postback(user(11), 'a=ask'));
+    const sum = await say(postback(user(11), 'a=askat', { datetime: `${DAY}T08:00` }));
+    assert.match(sum.text, /ช่าง: ใครก็ได้/);
+    await say(postback(user(11), 'a=confirm'));
+    const req = (await db.query("SELECT a.id, a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.source='line_request'", [user(11)])).rows[0];
+    assert.equal(req.staff_user_id, null); // the picked technician is not attached
+    const busy = await request(`/api/appointments/${req.id}/confirm`, { staff_user_id: staff[0].id });
+    assert.equal(busy.status, 409); assert.equal(busy.body.error, 'busy');
+    assert.equal((await db.query('SELECT status FROM appointment WHERE id=$1', [req.id])).rows[0].status, 'pending'); // still open for others
+    assert.equal((await request(`/api/appointments/${req.id}/confirm`, { staff_user_id: staff[1].id })).status, 200);
+    assert.equal((await db.query('SELECT staff_user_id, status FROM appointment WHERE id=$1', [req.id])).rows[0].staff_user_id, staff[1].id);
+  });
+
+  test('ask-the-shop requests: at most 3 per customer per 24 h, cancelled ones count', async () => {
+    await register(user(12), 'แอล');
+    const ask = async (hhmm) => {
+      await say(postback(user(12), 'a=book'));
+      await say(postback(user(12), `a=loc&id=${mainLoc.id}`));
+      await say(postback(user(12), `a=svc&id=${svc.id}`));
+      await say(postback(user(12), 'a=ask'));
+      await say(postback(user(12), 'a=askat', { datetime: `${DAY}T${hhmm}` }));
+      return say(postback(user(12), 'a=confirm'));
+    };
+    for (const t of ['07:00', '07:10', '07:20']) {
+      assert.match((await ask(t)).text, /คำขอ/);
+      const id = (await db.query("SELECT a.id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='pending' ORDER BY a.id DESC LIMIT 1", [user(12)])).rows[0].id;
+      await say(postback(user(12), `a=cancel&id=${id}`)); // cancel → frees the open-booking cap, still counts
+    }
+    assert.match((await ask('07:30')).text, /วันละ 3 ครั้ง/);
   });
 
   test('redelivered webhook event (same webhookEventId) is handled once', async () => {
@@ -356,7 +497,7 @@ try {
     const before = calls.length;
     await Promise.all([hook([e1]), hook([e2])]);
     const replies = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply').map((c) => c.body.messages[0].text);
-    assert.equal(replies.filter((t) => /ส่งคำขอแล้ว/.test(t)).length, 1, replies.join(' | '));
+    assert.equal(replies.filter((t) => /ส่งคำขอให้ร้านแล้ว/.test(t)).length, 1, replies.join(' | '));
     assert.equal(replies.filter((t) => /ทำไปแล้ว/.test(t)).length, 1, replies.join(' | '));
     const n = (await db.query('SELECT count(*)::int n FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1', [user(8)])).rows[0].n;
     assert.equal(n, 1);
@@ -374,11 +515,13 @@ try {
   });
 
   test('outcome retries: 403 stops at once; feature off pauses retries', async () => {
-    await toConfirm(user(8), second.id, 0, '14:30');
+    const card = await toTime(user(8), second.id, 0);
+    await say(postback(user(8), `a=time&t=${cardTimes(card).at(-1)}`)); // any free time
     await say(postback(user(8), 'a=confirm'));
     const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
     failOnce.set(`push:${user(8)}`, 403); // token revoked
-    assert.equal((await request(`/api/appointments/${id}/confirm`, {})).status, 200);
+    const assigned = (await db.query('SELECT staff_user_id FROM appointment WHERE id=$1', [id])).rows[0].staff_user_id;
+    assert.equal((await request(`/api/appointments/${id}/confirm`, { staff_user_id: assigned })).status, 200);
     const row = (await db.query('SELECT notified_status, notify_attempts FROM appointment WHERE id=$1', [id])).rows[0];
     assert.deepEqual(row, { notified_status: null, notify_attempts: 4 }); // given up, no retry
     await db.query('UPDATE appointment SET notify_next_at=now() WHERE id=$1', [id]);
@@ -392,15 +535,6 @@ try {
     await put('/api/platform/features', { features: { line_booking: true } });
     for (let i = 0; i < 30 && !pushesTo(user(8)).some((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)); i++) await sleep(100);
     assert.equal(pushesTo(user(8)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 1);
-  });
-
-  test('per-branch toggle off: direct booking posts nothing to the group', async () => {
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', notify_staff: false }] })).status, 200);
-    assert.equal((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === mainLoc.id).notify_staff, false);
-    const before = groupPush('Cstaff1', /นัดใหม่/).length;
-    await toConfirm(user(5), mainLoc.id, 0, '18:00');
-    assert.match((await say(postback(user(5), 'a=confirm'))).text, /จองแล้ว/);
-    assert.equal(groupPush('Cstaff1', /นัดใหม่/).length, before);
   });
 
   test('staff cannot change booking settings or push promos; feature off = bot silent', async () => {

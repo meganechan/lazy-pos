@@ -91,6 +91,8 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
         throw e;
       }
     },
+    // 1:1 friend's profile (displayName) — used to offer "use your LINE name".
+    profile: (userId) => call('GET', `/v2/bot/profile/${encodeURIComponent(userId)}`),
     groupMemberProfile: (groupId, userId) =>
       call('GET', `/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`),
   };

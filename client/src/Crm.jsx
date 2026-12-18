@@ -15,13 +15,17 @@ export function Appointments({ flash }) {
   const [date, setDate] = useState(bkkToday)
   const [list, setList] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [techs, setTechs] = useState({}) // location_id → bookable technicians
+  const [pickTech, setPickTech] = useState({}) // appointment id → chosen technician
   const load = () => api.appointments(date).then(setList).catch(() => setList([]))
+  useEffect(() => { api.appointmentTechnicians().then(setTechs).catch(() => {}) }, [])
   useEffect(() => { load(); const iv = setInterval(load, 30000); return () => clearInterval(iv) }, [date])
-  const act = (id, action) => {
+  const act = (id, action, body) => {
     setBusy(true)
-    api.appointmentAction(id, action)
+    api.appointmentAction(id, action, body)
       .then(() => flash(action === 'confirm' ? 'ยืนยันนัดแล้ว' : action === 'reject' ? 'ปฏิเสธนัดแล้ว' : 'ยกเลิกนัดแล้ว'))
-      .catch((e) => flash(e.body?.error === 'expired' ? 'หมดเวลาแล้ว' : e.body?.error === 'already_decided' ? 'มีคนตอบไปแล้ว' : e.message))
+      .catch((e) => flash({ expired: 'หมดเวลาแล้ว', already_decided: 'มีคนตอบไปแล้ว', busy: 'ช่างคนนี้มีคิวเวลานั้นแล้ว เลือกคนอื่น',
+        not_technician: 'เลือกช่างที่รับจองสาขานี้' }[e.body?.error] || e.message))
       .finally(() => { setBusy(false); load() })
   }
   return (
@@ -36,13 +40,21 @@ export function Appointments({ flash }) {
           <div className="grow">
             <div className="name">{hm(a.starts_at)}–{hm(a.ends_at)} · {a.customer_name || '-'}</div>
             <div className="meta">
-              #{a.id} {a.service_name} · {a.staff_name} · {a.location_name}
+              #{a.id} {a.service_name} · {a.staff_name || "ยังไม่ระบุช่าง"} · {a.location_name}
               {a.customer_phone ? ` · ${a.customer_phone}` : ''} · {STATUS[a.status]}
               {a.status === 'pending' && a.expires_at ? ` (ตอบก่อน ${hm(a.expires_at)})` : ''}
             </div>
           </div>
           {a.status === 'pending' && <>
-            <button className="btn" style={small} disabled={busy} onClick={() => act(a.id, 'confirm')}>ยืนยัน</button>
+            {!a.staff_user_id && (
+              <select aria-label={`ช่างที่รับ #${a.id}`} style={{ width: 'auto' }} value={pickTech[a.id] || ''}
+                onChange={(e) => setPickTech({ ...pickTech, [a.id]: e.target.value })}>
+                <option value="">เลือกช่างที่รับ</option>
+                {(techs[a.location_id] || []).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+              </select>
+            )}
+            <button className="btn" style={small} disabled={busy || (!a.staff_user_id && !pickTech[a.id])}
+              onClick={() => act(a.id, 'confirm', a.staff_user_id ? undefined : { staff_user_id: Number(pickTech[a.id]) })}>ยืนยัน</button>
             <button className="btn ghost" style={small} disabled={busy} onClick={() => act(a.id, 'reject')}>ปฏิเสธ</button>
           </>}
           {a.status === 'confirmed' && (
@@ -108,19 +120,9 @@ export function CrmSettings({ flash }) {
         {s.locations.map((l) => (
           <div key={l.location_id} style={{ ...row, margin: '6px 0' }}>
             <span style={{ minWidth: 90, fontWeight: 600 }}>{l.name}</span>
-            <select aria-label={`โหมดจอง ${l.name}`} style={{ width: 'auto' }} value={l.mode} onChange={(e) => setLoc(l.location_id, { mode: e.target.value })}>
-              <option value="direct">จองตรงตามช่องเวลา</option>
-              <option value="approval">รอช่างอนุมัติในกลุ่ม</option>
-            </select>
-            {l.mode === 'approval' && <>
-              <input type="number" min="5" max="1440" aria-label={`หมดอายุ (นาที) ${l.name}`} style={{ width: 90 }} value={l.approval_minutes}
-                onChange={(e) => setLoc(l.location_id, { approval_minutes: Number(e.target.value) })} /> <span className="meta">นาที</span>
-            </>}
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, fontWeight: 500 }}>
-              <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={l.mode === 'approval' || l.notify_staff}
-                disabled={l.mode === 'approval'} onChange={(e) => setLoc(l.location_id, { notify_staff: e.target.checked })} />
-              แจ้งกลุ่มช่างเมื่อจอง/ยกเลิก
-            </label>
+            <span className="meta">ช่างต้องยืนยันทุกการจอง ภายใน</span>
+            <input type="number" min="5" max="1440" aria-label={`เวลารอช่างยืนยัน (นาที) ${l.name}`} style={{ width: 90 }} value={l.approval_minutes}
+              onChange={(e) => setLoc(l.location_id, { approval_minutes: Number(e.target.value) })} /> <span className="meta">นาที (เลยแล้วแจ้งลูกค้าว่ายังไม่ยืนยัน)</span>
             <div style={{ ...row, width: '100%' }}>
               <span className="meta">ช่างที่รับจองสาขานี้ (ไม่เลือก = ทุกคน):</span>
               {s.staff.map((u) => (
@@ -132,7 +134,7 @@ export function CrmSettings({ flash }) {
             </div>
           </div>
         ))}
-        <div className="meta">แจ้งกลุ่มช่างนับโควต้าบอท owo (ใช้ร่วมทุกร้าน 300/เดือน) ตามจำนวนคนในกลุ่ม ต่อ 1 ข้อความ</div>
+        <div className="meta">ทุกการจอง/ยกเลิกแจ้งกลุ่มช่าง — นับโควต้าบอท owo (ใช้ร่วมทุกร้าน 300/เดือน) ตามจำนวนคนในกลุ่ม ต่อ 1 ข้อความ</div>
         <div style={{ ...row, ...sep }}>
           <label htmlFor="bpp" style={{ margin: 0 }}>ทุกกี่บาทได้ 1 แต้ม</label>
           <input id="bpp" type="number" min="1" style={{ width: 110 }} value={s.baht_per_point} onChange={(e) => setS({ ...s, baht_per_point: e.target.value })} />
