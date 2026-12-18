@@ -98,10 +98,22 @@ test('group bind code: single use, expires', async () => {
   await h.db.query("UPDATE line_bind_code SET expires_at = now() - interval '1 minute' WHERE code=$1", [expired.code]);
   assert.match(await say(expired.command), /หมดอายุ/);
   const code = (await h.request('/api/platform/line/bind-code', { kind: 'group' })).body;
-  assert.match(code.command, /^ผูกกลุ่ม [A-Z2-9]{8}$/);
+  assert.match(code.command, /^ผูกกลุ่ม \d{4}$/);
   assert.match(await say(code.command), /ผูกกลุ่มนี้เป็นกลุ่มช่างแล้ว/);
   assert.match(await say(code.command, { group: G2 }), /หมดอายุ/); // reuse
   assert.deepEqual((await h.db.query('SELECT group_id, store_id FROM line_staff_group')).rows, [{ group_id: G1, store_id: 1 }]);
+});
+
+test('4-digit codes: 5 wrong tries in a group → that group and user are held off for 15 min', async () => {
+  const G9 = 'C' + '9'.repeat(32); const U9 = 'U' + '9'.repeat(32);
+  const live = new Set((await h.db.query('SELECT code FROM line_bind_code WHERE used_at IS NULL AND expires_at > now()')).rows.map((r) => r.code));
+  const wrong = ['0001', '0002', '0003', '0004', '0005', '0006', '0007'].filter((c) => !live.has(c)).slice(0, 5);
+  for (const c of wrong) assert.match(await say(`ผูกกลุ่ม ${c}`, { group: G9, user: U9 }), /ไม่ถูกต้อง/);
+  const good = (await h.request('/api/platform/line/bind-code', { kind: 'group' })).body;
+  assert.match(await say(good.command, { group: G9, user: U9 }), /ผิดหลายครั้ง/); // even a right code waits
+  assert.equal((await h.db.query('SELECT count(*)::int n FROM line_staff_group WHERE group_id=$1', [G9])).rows[0].n, 0);
+  assert.equal((await h.db.query('SELECT used_at FROM line_bind_code WHERE code=$1', [good.code])).rows[0].used_at, null); // not burned
+  await h.db.query('UPDATE line_bind_code SET expires_at=now() WHERE code=$1', [good.code]);
 });
 
 test('feature off → attendance ignored', async () => {

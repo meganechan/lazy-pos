@@ -2645,6 +2645,23 @@ async function staffPush(storeId, locationId, messages, retryKeyName) {
   return staffPushToGroup(g.group_id, messages, retryKeyName);
 }
 
+// Wrong bind codes per group and per LINE user: 5 in 15 min → refused for the
+// rest of the window, so a 4-digit code can't be walked.
+// ponytail: in memory (one app instance; a restart resets it) — move to a
+// table if the app ever runs several instances.
+const BIND_FAIL_MAX = 5; const BIND_FAIL_WINDOW_MS = 15 * 60000;
+const bindFails = new Map();
+const bindKeys = (src) => [src.groupId && `g:${src.groupId}`, src.userId && `u:${src.userId}`].filter(Boolean);
+function bindBlocked(src) {
+  const now = Date.now();
+  return bindKeys(src).some((k) => (bindFails.get(k) || []).filter((t) => now - t < BIND_FAIL_WINDOW_MS).length >= BIND_FAIL_MAX);
+}
+function bindFailed(src) {
+  const now = Date.now();
+  for (const k of bindKeys(src)) bindFails.set(k, [...(bindFails.get(k) || []).filter((t) => now - t < BIND_FAIL_WINDOW_MS), now]);
+}
+const BIND_BLOCKED_REPLY = 'ใส่รหัสผิดหลายครั้ง — รอ 15 นาทีแล้วลองใหม่';
+
 // Consume a one-time bind code (single use, unexpired, right kind) and apply it
 // in the same transaction, so a failed apply does not burn the code.
 async function consumeBindCode(code, kind, apply) {
@@ -2729,6 +2746,7 @@ async function handleStaffEvent(ev) {
 
   if (cmd?.kind === 'bind_group') {
     if (src.type !== 'group' || !src.groupId) return reply('พิมพ์รหัสผูกกลุ่มในกลุ่มช่างเท่านั้น');
+    if (bindBlocked(src)) return reply(BIND_BLOCKED_REPLY);
     let done;
     try {
       done = await consumeBindCode(cmd.code, 'group', async (row, query) => {
@@ -2753,7 +2771,7 @@ async function handleStaffEvent(ev) {
       if (e.bindReply) return reply(e.bindReply);
       throw e;
     }
-    if (!done) return reply('รหัสไม่ถูกต้องหรือหมดอายุ — สร้างรหัสใหม่ในหน้าตั้งค่า');
+    if (!done) { bindFailed(src); return reply('รหัสไม่ถูกต้องหรือหมดอายุ — สร้างรหัสใหม่ในหน้าตั้งค่า'); }
     await audit(done.row.created_by, done.row.store_id, 'line_group_bind', 'line_staff_group', src.groupId,
       { location_id: done.row.location_id });
     const loc = done.row.location_id
@@ -2763,6 +2781,7 @@ async function handleStaffEvent(ev) {
 
   if (cmd?.kind === 'bind_staff') {
     if (!src.userId) return reply('ระบบอ่านบัญชี LINE ของคุณไม่ได้ (ต้องใช้ LINE บนมือถือ)');
+    if (bindBlocked(src)) return reply(BIND_BLOCKED_REPLY);
     let done;
     try {
       done = await consumeBindCode(cmd.code, 'staff', (row, query) => query(
@@ -2776,7 +2795,7 @@ async function handleStaffEvent(ev) {
       if (e.bindReply) return reply(e.bindReply);
       throw e;
     }
-    if (!done) return reply('รหัสไม่ถูกต้องหรือหมดอายุ — ขอรหัสใหม่จากเจ้าของร้าน');
+    if (!done) { bindFailed(src); return reply('รหัสไม่ถูกต้องหรือหมดอายุ — ขอรหัสใหม่จากเจ้าของร้าน'); }
     await audit(done.row.created_by, done.row.store_id, 'staff_line_link', 'app_user', done.row.user_id, { via: 'line' });
     return reply(`ผูก LINE กับ ${done.result.name} แล้ว ✅ กด "เข้างาน" ได้เลย`);
   }
@@ -3042,12 +3061,19 @@ app.post('/api/platform/line/bind-code', requireOwner, async (req, res) => {
       [b.user_id, storeId])).rows[0]?.id;
     if (!userId) return res.status(404).json({ error: 'staff not found' });
   } else return res.status(400).json({ error: 'kind must be group or staff' });
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const code = Array.from({ length: 8 }, () => alphabet[randomInt(alphabet.length)]).join('');
-  const row = (await q(
-    `INSERT INTO line_bind_code (code, store_id, kind, location_id, user_id, created_by, expires_at)
-     VALUES ($1,$2,$3,$4,$5,$6, now() + make_interval(mins => $7)) RETURNING code, kind, expires_at`,
-    [code, storeId, b.kind, locationId, userId, req.user.id, BIND_CODE_TTL_MIN])).rows[0];
+  // 4 digits (Tony 2026-12-19: easy to type). 10,000 codes: guessing is held
+  // back by single use + 15 min expiry + bindGuard (5 wrong tries / 15 min per
+  // group and per LINE user). A dead code (used or expired) may be issued again.
+  let row = null;
+  for (let attempt = 0; attempt < 30 && !row; attempt++) {
+    const code = String(randomInt(10000)).padStart(4, '0');
+    await q('DELETE FROM line_bind_code WHERE code=$1 AND (used_at IS NOT NULL OR expires_at < now())', [code]);
+    row = (await q(
+      `INSERT INTO line_bind_code (code, store_id, kind, location_id, user_id, created_by, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6, now() + make_interval(mins => $7)) ON CONFLICT (code) DO NOTHING RETURNING code, kind, expires_at`,
+      [code, storeId, b.kind, locationId, userId, req.user.id, BIND_CODE_TTL_MIN])).rows[0];
+  }
+  if (!row) return res.status(503).json({ error: 'try_again' });
   await audit(req.user.id, storeId, 'line_bind_code', 'line_bind_code', null, { kind: b.kind, location_id: locationId, user_id: userId });
   res.json({ ...row, command: `${b.kind === 'group' ? 'ผูกกลุ่ม' : 'ผูกพนักงาน'} ${row.code}` });
 });

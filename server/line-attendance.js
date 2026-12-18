@@ -43,13 +43,17 @@ export const autoCheckoutDue = (clock, at = '02:00') => toMin(clock.hhmm) >= toM
 // Group text → command. Buttons in the morning post send these same texts
 // (message actions), because LINE only includes source.userId for MESSAGE
 // events in a group, not postbacks.
+// Bind codes: 4 digits (easy to type on a phone; Thai digits ๐-๙ accepted,
+// space optional). Older 8-character codes still parse until they expire.
+const BIND_CODE = '(\\d{4}|[A-Za-z2-9]{8})';
+const thaiDigits = (s) => s.replace(/[๐-๙]/g, (c) => String(c.charCodeAt(0) - 0x0e50));
 export function parseCommand(text) {
-  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  const t = thaiDigits(String(text || '').replace(/\s+/g, ' ').trim());
   let m;
   if ((m = t.match(/^เข้างาน(?: (.+))?$/))) return { kind: 'in', place: m[1] || '' };
   if (/^ออกงาน$/.test(t)) return { kind: 'out' };
-  if ((m = t.match(/^ผูกกลุ่ม ([A-Za-z2-9]{8})$/))) return { kind: 'bind_group', code: m[1].toUpperCase() };
-  if ((m = t.match(/^ผูกพนักงาน ([A-Za-z2-9]{8})$/))) return { kind: 'bind_staff', code: m[1].toUpperCase() };
+  if ((m = t.match(new RegExp(`^ผูกกลุ่ม ?${BIND_CODE}$`)))) return { kind: 'bind_group', code: m[1].toUpperCase() };
+  if ((m = t.match(new RegExp(`^ผูกพนักงาน ?${BIND_CODE}$`)))) return { kind: 'bind_staff', code: m[1].toUpperCase() };
   return null;
 }
 
