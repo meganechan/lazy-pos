@@ -6,13 +6,14 @@
 // index.js wires it once: crm.init(deps); app.use('/api', crm.router) after the
 // auth gate; crm.tick() on the scheduler. line-hooks.js forwards webhook events.
 import express from 'express';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { createLineClient, retryKeyFor } from './adapters/line.js';
 import { businessClock } from './line-attendance.js';
 import {
   freeSlots, inHorizon, validDate, pointsFor, normalizePhone, cleanName, parseDecision, addDays,
   pb, quick, MENU, datePicker, apptLine, when, STATUS_TH, requestMessage,
-  PDPA_SHORT, consentOffer, dayLabel, serviceCarousel, timeCard, ADVANCE_DAYS, LEAD_MIN,
+  PDPA_SHORT, consentOffer, dayLabel, timeCard, ADVANCE_DAYS, LEAD_MIN, requestDetail,
+  DEFAULT_BOOKING_MIN, REF_MAX_IMAGES, REF_MAX_BYTES, REF_MAX_PER_DAY, NOTE_MAX, cleanJobs, jobsMinutes, jobsLabel, jobsPicker,
   CANCEL_BEFORE_MIN, REMIND_BEFORE_MIN, CHAT_STATE_TTL_MIN, MAX_OPEN_PER_MEMBER,
 } from './crm-logic.js';
 
@@ -49,11 +50,6 @@ async function bookableStaff(storeId, locationId) {
              OR EXISTS (SELECT 1 FROM staff_location sl WHERE sl.location_id=$2 AND sl.user_id=u.id))
       ORDER BY u.id`, [storeId, locationId ?? null])).rows;
 }
-async function bookableServices(storeId) {
-  return (await q(
-    `SELECT id, name, duration_min, base_price FROM service
-      WHERE store_id=$1 AND active AND COALESCE(is_addon,false)=false ORDER BY category NULLS LAST, name`, [storeId])).rows;
-}
 // Who is busy when: held appointments, plus (for today) bills a technician is
 // working on or assigned to — started → until started_at + estimate (at least
 // 15 min more while still in progress); not started → from now for the estimate.
@@ -83,6 +79,13 @@ async function apptView(storeId, id, query = q) {
        LEFT JOIN member m ON m.id = a.member_id
       WHERE a.id=$1 AND a.store_id=$2`, [id, storeId])).rows[0] || null;
 }
+// Public links to a booking's reference photos (unguessable token, no login:
+// the staff group opens them in LINE). Needs PUBLIC_BASE_URL; none → no links.
+async function refLinks(apptId) {
+  if (!d.publicBaseUrl) return [];
+  return (await q('SELECT token FROM booking_ref_image WHERE appointment_id=$1 ORDER BY id', [apptId])).rows
+    .map((r) => `${d.publicBaseUrl.replace(/\/$/, '')}/r/${r.token}`);
+}
 // Latest consent row wins (append-only history).
 async function marketingConsent(memberId) {
   return (await q('SELECT granted, created_at FROM marketing_consent WHERE member_id=$1 ORDER BY id DESC LIMIT 1', [memberId])).rows[0] || null;
@@ -108,25 +111,30 @@ async function pushCustomer(storeId, appt, text, key) {
 // ---- booking (one transaction, store-level advisory lock) ----
 // ponytail: one lock per store serializes all bookings of a shop — fine at
 // salon volume; lock per staff if a store ever books many per second.
-async function book(storeId, memberId, s, source = 'line') {
+// The customer's words for the shop: picked jobs + free text.
+const noteOf = (s) => [jobsLabel(s.jobs), s.note].filter(Boolean).join(' — ') || null;
+// Reference photos picked up in the chat (same store + LINE user) now belong to the booking.
+const linkRefs = (tx, storeId, lineUserId, ids, apptId) => (ids?.length && lineUserId
+  ? tx('UPDATE booking_ref_image SET appointment_id=$4 WHERE store_id=$1 AND line_user_id=$2 AND id = ANY($3::int[]) AND appointment_id IS NULL', [storeId, lineUserId, ids, apptId])
+  : null);
+async function book(storeId, memberId, s, lineUserId = null, source = 'line') {
   const client = await d.pool.connect();
   const tx = (t, p) => client.query(t, p);
   try {
     await tx('BEGIN');
     await tx("SELECT pg_advisory_xact_lock(hashtext('appointment'), $1)", [storeId]);
     const loc = (await bookableLocations(storeId)).find((l) => l.id === s.location_id);
-    const svc = (await tx('SELECT id, duration_min FROM service WHERE id=$1 AND store_id=$2 AND active', [s.service_id, storeId])).rows[0];
-    const staff = (await bookableStaff(storeId, s.location_id)).map((u) => u.id);
-    const staffIds = s.staff_id ? staff.filter((id) => id === s.staff_id) : staff;
-    if (!loc || !svc) { await tx('ROLLBACK'); return { ok: false, reason: 'gone' }; }
+    const minutes = jobsMinutes(s.jobs); // from the picked jobs, never from the client
+    const staffIds = (await bookableStaff(storeId, s.location_id)).map((u) => u.id);
+    if (!loc) { await tx('ROLLBACK'); return { ok: false, reason: 'gone' }; }
     // Under the same lock, so two quick confirms cannot both pass the cap.
     if (memberId) {
       const open = (await tx(`SELECT count(*)::int n FROM appointment a WHERE a.store_id=$1 AND a.member_id=$2 AND ${HOLDS} AND a.ends_at > now()`,
         [storeId, memberId])).rows[0].n;
       if (open >= MAX_OPEN_PER_MEMBER) { await tx('ROLLBACK'); return { ok: false, reason: 'limit' }; }
     }
-    if (s.request) return await requestInsert(tx, storeId, memberId, loc, svc, s, source);
-    const slot = freeSlots({ loc, date: s.date, durationMin: svc.duration_min, staffIds, busy: await busyFor(storeId, s.date, tx) })
+    if (s.request) return await requestInsert(tx, storeId, memberId, loc, minutes, s, lineUserId);
+    const slot = freeSlots({ loc, date: s.date, durationMin: minutes, staffIds, busy: await busyFor(storeId, s.date, tx) })
       .find((x) => x.time === s.time);
     if (!slot) { await tx('ROLLBACK'); return { ok: false, reason: 'taken' }; }
     // "Anyone": the free technician with the fewest held appointments that day.
@@ -136,11 +144,12 @@ async function book(storeId, memberId, s, source = 'line') {
     // Tony 2026-12-19: never confirmed automatically — a technician confirms every booking.
     const approval = true;
     const row = (await tx(
-      `INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $8='pending' THEN now() + make_interval(mins => $10::int) END)
+      `INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source, expires_at, note)
+       VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8, CASE WHEN $7='pending' THEN now() + make_interval(mins => $9::int) END, $10)
        RETURNING id`,
-      [storeId, loc.id, memberId, svc.id, staffId, slot.startsAt, slot.endsAt,
-       approval ? 'pending' : 'confirmed', source, loc.approval_minutes])).rows[0];
+      [storeId, loc.id, memberId, staffId, slot.startsAt, slot.endsAt,
+       approval ? 'pending' : 'confirmed', source, loc.approval_minutes, noteOf(s)])).rows[0];
+    await linkRefs(tx, storeId, lineUserId, s.images, row.id);
     await tx('COMMIT');
     await d.audit(null, storeId, 'appointment_create', 'appointment', row.id, { via: source, member_id: memberId, status: approval ? 'pending' : 'confirmed' });
     return { ok: true, appt: await apptView(storeId, row.id), approval, minutes: loc.approval_minutes, notify: loc.notify_staff };
@@ -154,7 +163,7 @@ async function book(storeId, memberId, s, source = 'line') {
 // system, no free technician, or full). Always a pending request to the staff
 // group; it holds nobody's slot (no technician yet) and the technician who
 // confirms takes it. Runs inside book()'s transaction and lock.
-async function requestInsert(tx, storeId, memberId, loc, svc, s, source) {
+async function requestInsert(tx, storeId, memberId, loc, minutes, s, lineUserId) {
   const startsAt = new Date(`${s.date}T${s.time}:00+07:00`);
   if (!inHorizon(s.date, today()) || !(startsAt.getTime() > Date.now())) { await tx('ROLLBACK'); return { ok: false, reason: 'gone' }; }
   // Each request posts to the staff group (shared owo quota): at most
@@ -164,10 +173,11 @@ async function requestInsert(tx, storeId, memberId, loc, svc, s, source) {
     [storeId, memberId])).rows[0].n;
   if (asks >= MAX_ASKS_PER_DAY) { await tx('ROLLBACK'); return { ok: false, reason: 'ask_limit' }; }
   const row = (await tx(
-    `INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source, expires_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$6::timestamptz + make_interval(mins => $7::int),'pending','line_request', now() + make_interval(mins => $8::int))
+    `INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source, expires_at, note)
+     VALUES ($1,$2,$3,NULL,NULL,$4,$4::timestamptz + make_interval(mins => $5::int),'pending','line_request', now() + make_interval(mins => $6::int), $7)
      RETURNING id`,
-    [storeId, loc.id, memberId, svc.id, null, startsAt, svc.duration_min, loc.approval_minutes])).rows[0];
+    [storeId, loc.id, memberId, startsAt, minutes, loc.approval_minutes, noteOf(s)])).rows[0];
+  await linkRefs(tx, storeId, lineUserId, s.images, row.id);
   await tx('COMMIT');
   await d.audit(null, storeId, 'appointment_create', 'appointment', row.id, { via: 'line_request', member_id: memberId, status: 'pending' });
   return { ok: true, appt: await apptView(storeId, row.id), approval: true, request: true, minutes: loc.approval_minutes, notify: true };
@@ -237,7 +247,7 @@ const RETRY_BACKOFF_MIN = [1, 5, 15, 60];
 const OUTCOME_SQL = `(status IN ('confirmed','rejected','expired') OR (status='cancelled' AND decided_by IS NOT NULL))`;
 const OUTCOME_TEXT = {
   cancelled: (a) => `ร้านยกเลิกนัดนี้ ขออภัย 🙏\n${apptLine(a)}\nติดต่อร้าน หรือจองเวลาใหม่ได้`,
-  confirmed: (a) => `✅ ร้านยืนยันนัดแล้ว\n${apptLine(a)}`,
+  confirmed: (a) => `ช่าง${a.staff_name ? a.staff_name + ' ' : ''}คอนเฟิร์มนัดแล้ว ✅\n${apptLine(a)}`,
   rejected: (a) => `ร้านไม่สะดวกรับนัดนี้ ขออภัย 🙏\n${apptLine(a)}\nลองเลือกเวลาอื่นได้`,
   expired: (a) => `ร้านยังไม่ยืนยันนัดนี้ (หมดเวลารอ) ขออภัย 🙏\n${apptLine(a)}\nจองเวลาอื่นได้เลย`,
 };
@@ -277,48 +287,41 @@ const today = () => businessClock().day;
 const MAX_ASKS_PER_DAY = 3;
 const instantMs = (date, time) => new Date(`${date}T${time}:00+07:00`).getTime();
 
-// ---- booking chat: branch → service → day → time (card) → [name] → confirm ----
-// st = { step: 'book'|'reg_name'|'reg_phone'|'summary', data: { location_id,
-//        service_id, date, time, staff_id?, request? }, reg: { name, phone } }
+// ---- booking chat: [branch] → day → time (card) → jobs + note/photos → [name] → confirm ----
+// st = { step: 'book'|'jobs'|'reg_name'|'reg_phone'|'summary', data: { location_id,
+//        date, time, request?, jobs: [], note, images: [ref ids] }, reg: { name, phone } }
 async function locOf(storeId, id) { return (await bookableLocations(storeId)).find((l) => l.id === id) || null; }
-async function svcOf(storeId, id) { return (await bookableServices(storeId)).find((s) => s.id === id) || null; }
-async function slotsOn(storeId, loc, svc, date, staffId, busy) {
+const minutesOf = (data) => (data.jobs ? jobsMinutes(data.jobs) : DEFAULT_BOOKING_MIN);
+async function slotsOn(storeId, loc, durationMin, date, busy) {
   const staff = (await bookableStaff(storeId, loc.id)).map((u) => u.id);
-  return freeSlots({ loc, date, durationMin: svc.duration_min, staffIds: staffId ? staff.filter((id) => id === staffId) : staff,
-    busy: busy || await busyFor(storeId, date) });
+  return freeSlots({ loc, date, durationMin, staffIds: staff, busy: busy || await busyFor(storeId, date) });
 }
 const askShopBtn = (label = 'ขอเวลาอื่น (ถามร้าน)') => pb(label, 'a=ask', label);
 
 async function startBooking(ctx) {
   const locs = await bookableLocations(ctx.storeId);
   if (!locs.length) return ctx.reply(quick('ตอนนี้ยังไม่เปิดรับจองทาง LINE โทรหาร้านได้เลย', MENU));
-  if (locs.length === 1) return askService(ctx, { step: 'book', data: { location_id: locs[0].id } });
+  if (locs.length === 1) return askDate(ctx, { step: 'book', data: { location_id: locs[0].id } });
   await setState(ctx.storeId, ctx.userId, { step: 'book', data: {} });
   return ctx.reply(quick('จองที่สาขาไหน?', locs.map((l) => pb(l.name, `a=loc&id=${l.id}`, l.name))));
 }
-async function askService(ctx, st, page = 0) {
-  const svcs = await bookableServices(ctx.storeId);
-  if (!svcs.length) return ctx.reply(quick('ร้านยังไม่มีบริการให้จองทาง LINE โทรหาร้านได้เลย', MENU));
-  await setState(ctx.storeId, ctx.userId, st);
-  return ctx.reply(serviceCarousel(svcs, page));
-}
 // Day buttons: the next days that still have a free time; closed/full days are
 // left out. No day at all → offer to ask the shop instead of "no slots".
-async function askDate(ctx, st) {
+async function askDate(ctx, st, lead = null) {
+  const out = (m) => ctx.reply(lead ? [lead, m] : m);
   const loc = await locOf(ctx.storeId, st.data.location_id);
-  const svc = await svcOf(ctx.storeId, st.data.service_id);
-  if (!loc || !svc) return restart(ctx);
-  const t = today();
+  if (!loc) return restart(ctx);
+  const t = today(); const mins = minutesOf(st.data);
   const days = [];
   for (let i = 0; i <= ADVANCE_DAYS && days.length < 7; i++) {
     const date = addDays(t, i);
-    if ((await slotsOn(ctx.storeId, loc, svc, date, st.data.staff_id)).length) days.push(date);
+    if ((await slotsOn(ctx.storeId, loc, mins, date)).length) days.push(date);
   }
   st.step = 'book'; delete st.data.date; delete st.data.time; delete st.data.request;
   await setState(ctx.storeId, ctx.userId, st);
   if (!days.length)
-    return ctx.reply(quick(`${svc.name}: ระบบยังไม่มีคิวว่างให้เลือกช่วงนี้ — ส่งคำขอให้ร้านช่วยหาเวลาได้ ร้านจะตอบกลับในแชทนี้`, [askShopBtn('ถามร้าน / ขอเวลา'), ...MENU]));
-  return ctx.reply(quick(`${svc.name} (${svc.duration_min} นาที) — วันไหนดี?`, [
+    return out(quick('ระบบยังไม่มีคิวว่างให้เลือกช่วงนี้ — ส่งคำขอให้ร้านช่วยหาเวลาได้ ร้านจะตอบกลับในแชทนี้', [askShopBtn('ถามร้าน / ขอเวลา'), ...MENU]));
+  return out(quick('วันไหนดี?', [
     ...days.map((date) => pb(dayLabel(date, t), `a=date&d=${date}`, dayLabel(date, t))), datePicker(t), askShopBtn(),
   ]));
 }
@@ -326,25 +329,41 @@ async function askDate(ctx, st) {
 async function askTime(ctx, st, lead = null) {
   const out = (m) => ctx.reply(lead ? [lead, m] : m);
   const loc = await locOf(ctx.storeId, st.data.location_id);
-  const svc = await svcOf(ctx.storeId, st.data.service_id);
-  if (!loc || !svc || !validDate(st.data.date)) return restart(ctx);
-  const slots = await slotsOn(ctx.storeId, loc, svc, st.data.date, st.data.staff_id);
+  if (!loc || !validDate(st.data.date)) return restart(ctx);
+  const mins = minutesOf(st.data);
+  const slots = await slotsOn(ctx.storeId, loc, mins, st.data.date);
   st.step = 'book'; delete st.data.time; delete st.data.request;
   await setState(ctx.storeId, ctx.userId, st);
   const label = dayLabel(st.data.date, today());
   if (!slots.length)
     return out(quick(`${label} ระบบไม่มีเวลาว่างให้เลือก — ส่งคำขอให้ร้านช่วยดูได้ หรือเลือกวันอื่น`, [askShopBtn('ถามร้าน (เวลาอื่น)'), pb('เลือกวันอื่น', 'a=days', 'เลือกวันอื่น')]));
-  const staff = st.data.staff_id ? (await bookableStaff(ctx.storeId, loc.id)).find((u) => u.id === st.data.staff_id) : null;
   return out(timeCard({
-    title: `${label} · ${svc.name}`,
-    subtitle: `${loc.name} · ช่าง: ${staff ? staff.name : 'ใครก็ได้'} · ${svc.duration_min} นาที`,
+    title: label, subtitle: `${loc.name} · ประมาณ ${mins} นาที`,
     times: slots.map((x) => x.time),
-    footer: [['เลือกช่าง', 'a=pickstaff'], ['ถามร้าน (เวลาอื่น)', 'a=ask'], ['เปลี่ยนวัน', 'a=days']],
+    footer: [['ถามร้าน (เวลาอื่น)', 'a=ask'], ['เปลี่ยนวัน', 'a=days']],
   }));
+}
+// After a time: the job guide (toggle buttons) + free text / photos.
+async function askJobs(ctx, st, lead = null) {
+  st.step = 'jobs'; st.data.jobs ||= []; st.data.images ||= [];
+  await setState(ctx.storeId, ctx.userId, st);
+  const m = jobsPicker(st.data.jobs, st.data.images.length, st.data.jv || 0);
+  return ctx.reply(lead ? [lead, m] : m);
+}
+// "เสร็จแล้ว": the picked time must still fit the summed minutes (requests skip
+// the check — the shop decides); then name (first time) or the summary.
+async function jobsDone(ctx, cust, st) {
+  if (!st.data.request) {
+    const loc = await locOf(ctx.storeId, st.data.location_id);
+    if (!loc) return restart(ctx);
+    const fits = (await slotsOn(ctx.storeId, loc, minutesOf(st.data), st.data.date)).some((x) => x.time === st.data.time);
+    if (!fits) return askTime(ctx, st, quick(`${st.data.time} ว่างไม่พอสำหรับ ${minutesOf(st.data)} นาที — เลือกเวลาใหม่`));
+  }
+  st.data.jobs_done = true;
+  return cust.member_id ? askSummary(ctx, st) : askName(ctx, st);
 }
 async function askName(ctx, st) {
   st.step = 'reg_name'; st.reg ||= {};
-  await setState(ctx.storeId, ctx.userId, st);
   let lineName = null;
   try { lineName = cleanName((await ctx.client?.profile?.(ctx.userId))?.displayName); } catch {}
   st.reg.line_name = lineName;
@@ -353,21 +372,41 @@ async function askName(ctx, st) {
 }
 async function askSummary(ctx, st) {
   const loc = await locOf(ctx.storeId, st.data.location_id);
-  const svc = await svcOf(ctx.storeId, st.data.service_id);
-  if (!loc || !svc) return restart(ctx);
+  if (!loc) return restart(ctx);
   st.step = 'summary';
   await setState(ctx.storeId, ctx.userId, st);
-  const staff = st.data.staff_id && !st.data.request ? (await bookableStaff(ctx.storeId, loc.id)).find((u) => u.id === st.data.staff_id) : null;
-  const head = st.data.request ? 'ขอเวลา (ร้านจะยืนยัน)' : 'สรุปนัด';
-  const note = `\nช่างจะยืนยันภายใน ${loc.approval_minutes} นาที`;
+  const head = st.data.request ? 'ขอเวลา' : 'สรุปนัด';
+  const what = [jobsLabel(st.data.jobs) || 'ยังไม่ระบุ', st.data.note ? `"${st.data.note}"` : '', st.data.images?.length ? `รูป ${st.data.images.length}` : ''].filter(Boolean).join(' · ');
   const who = st.reg?.name ? `\nชื่อ: ${st.reg.name}${st.reg.phone ? ' · ' + st.reg.phone : ''}\n${PDPA_SHORT}` : '';
   return ctx.reply(quick(
-    `${head}\n${dayLabel(st.data.date, today())} ${st.data.date} ${st.data.time}\n${svc.name} · ${loc.name} · ช่าง: ${staff ? staff.name : 'ใครก็ได้'}${note}${who}`,
+    `${head}\n${dayLabel(st.data.date, today())} ${st.data.date} ${st.data.time} (ประมาณ ${minutesOf(st.data)} นาที) · ${loc.name}\n${what}\nช่างจะคอนเฟิร์มกลับภายใน ${loc.approval_minutes} นาที${who}`,
     [pb(st.data.request ? 'ส่งคำขอ' : 'ยืนยันจอง', 'a=confirm', st.data.request ? 'ส่งคำขอ' : 'ยืนยันจอง'), pb('ยกเลิก', 'a=stop', 'ยกเลิก')],
   ));
 }
-// After a time is chosen: registration (first time only), then the summary.
-const afterTime = (ctx, cust, st) => (cust.member_id ? askSummary(ctx, st) : askName(ctx, st));
+// After a time is chosen: the job guide (once), then name/summary.
+const afterTime = (ctx, cust, st) => (st.data.jobs_done ? jobsDone(ctx, cust, st) : askJobs(ctx, st));
+
+// A reference photo sent during the job step: kept in the app DB (no external
+// storage), served to the staff group by an unguessable link, purged by the tick.
+async function saveRefImage(ctx, st, messageId) {
+  if ((st.data.images || []).length >= REF_MAX_IMAGES) return { ok: false, reason: 'too_many' };
+  // Per customer per 24 h, booked or not (book → cancel → repeat can't fill the DB).
+  const today24 = (await q(`SELECT count(*)::int n FROM booking_ref_image WHERE store_id=$1 AND line_user_id=$2 AND created_at > now() - interval '24 hours'`,
+    [ctx.storeId, ctx.userId])).rows[0].n;
+  if (today24 >= REF_MAX_PER_DAY) return { ok: false, reason: 'daily' };
+  let content;
+  try { content = await ctx.client?.content?.(messageId, REF_MAX_BYTES); } catch (e) {
+    console.error('[crm image]', ctx.storeId, e.message);
+    if (e.tooLarge) return { ok: false, reason: 'size' };
+  }
+  if (!content?.data?.length) return { ok: false, reason: 'fetch' };
+  if (content.data.length > REF_MAX_BYTES || !/^image\/(jpeg|png|webp)$/.test(content.type || '')) return { ok: false, reason: 'size' };
+  const row = (await q(
+    `INSERT INTO booking_ref_image (store_id, line_user_id, token, content_type, data) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+    [ctx.storeId, ctx.userId, randomBytes(18).toString('base64url'), content.type, content.data])).rows[0];
+  st.data.images = [...(st.data.images || []), row.id];
+  return { ok: true };
+}
 
 async function restart(ctx) {
   await setState(ctx.storeId, ctx.userId, {});
@@ -437,15 +476,30 @@ async function registerMember(ctx, reg) {
 // → true when the group got it.
 async function notifyStaff(ctx, locationId, message, key) {
   if (!ctx.staffPush) return false;
-  try { await ctx.staffPush(ctx.storeId, locationId, [message], key); return true; }
+  try { await ctx.staffPush(ctx.storeId, locationId, Array.isArray(message) ? message : [message], key); return true; }
   catch (e) { console.error('[crm staffPush]', ctx.storeId, key, e.message); return false; }
 }
 
 // Customer 1:1 event (signature already verified by the webhook route).
 // ctx = { storeId, reply(msg), staffPush?(storeId, locationId, messages, key) }
-export async function handleCustomerEvent(ctx, ev) {
+// One customer's events run one at a time, in arrival order: LINE delivers each
+// photo of a multi-photo send (and a quick "เสร็จแล้ว") as its own webhook, and
+// every handler reads → changes → writes the chat state.
+// ponytail: in memory (one app instance) — use pg_advisory_lock on
+// (store, user) if the app ever runs several instances.
+const userQueues = new Map();
+export function handleCustomerEvent(ctx, ev) {
   const src = ev.source || {};
-  if (src.type !== 'user' || !src.userId) return;
+  if (src.type !== 'user' || !src.userId) return Promise.resolve();
+  const key = `${ctx.storeId}:${src.userId}`;
+  const run = (userQueues.get(key) || Promise.resolve()).then(() => handleOne(ctx, ev), () => handleOne(ctx, ev));
+  const tail = run.catch(() => {});
+  userQueues.set(key, tail);
+  tail.then(() => { if (userQueues.get(key) === tail) userQueues.delete(key); });
+  return run;
+}
+async function handleOne(ctx, ev) {
+  const src = ev.source || {};
   if (!(await bookingEnabled(ctx.storeId))) return;
   // LINE redelivers after timeouts; handle each webhookEventId once (same
   // table as the staff webhook; pruned there after 2 days).
@@ -488,46 +542,42 @@ export async function handleCustomerEvent(ctx, ev) {
   }
   if (ev.type === 'follow') return ctx.reply(quick('ยินดีต้อนรับ 🙏 กด "จองคิว" ด้านล่างได้เลย', MENU));
 
+  // Job step: toggles, free text (details / wanted technician) and photos.
+  if (st.step === 'jobs') {
+    if (a === 'job') {
+      // Buttons carry the picker version: a second tap on an old row is ignored.
+      if (p.get('v') != null && Number(p.get('v')) !== (st.data.jv || 0)) return askJobs(ctx, st);
+      st.data.jv = (st.data.jv || 0) + 1;
+      const k = p.get('k'); const jobs = new Set(st.data.jobs || []);
+      if (k === 'unsure') { jobs.clear(); jobs.add('unsure'); } else if (cleanJobs([k]).length) { jobs.delete('unsure'); jobs.has(k) ? jobs.delete(k) : jobs.add(k); }
+      st.data.jobs = cleanJobs([...jobs]);
+      return askJobs(ctx, st);
+    }
+    if (text) {
+      st.data.note = [st.data.note, text].filter(Boolean).join(' / ').slice(0, NOTE_MAX);
+      return askJobs(ctx, st);
+    }
+    if (ev.type === 'message' && ev.message?.type === 'image') {
+      const r = await saveRefImage(ctx, st, ev.message.id);
+      await setState(ctx.storeId, ctx.userId, st);
+      if (!r.ok) return askJobs(ctx, st, quick({ too_many: `ส่งรูปได้สูงสุด ${REF_MAX_IMAGES} รูปต่อการจอง`, daily: `วันนี้ส่งรูปครบ ${REF_MAX_PER_DAY} รูปแล้ว พิมพ์บอกแทนได้`, size: 'รูปใหญ่เกิน 5 MB หรือไม่ใช่รูป ลองรูปอื่น' }[r.reason] || 'รับรูปนี้ไม่ได้ ลองส่งใหม่ หรือพิมพ์บอกแทน'));
+      return askJobs(ctx, st);
+    }
+    if (a === 'jobsdone') return jobsDone(ctx, cust, st);
+  }
+
   switch (a) {
     case 'book': return startBooking(ctx);
     case 'loc': {
       if (!(await locOf(ctx.storeId, pick('id')))) return restart(ctx);
-      return askService(ctx, { step: 'book', data: { location_id: pick('id') } });
+      return askDate(ctx, { step: 'book', data: { location_id: pick('id') } });
     }
-    case 'svc': {
-      if (!st.data.location_id) {
-        const locs = await bookableLocations(ctx.storeId);
-        if (locs.length !== 1) return restart(ctx);
-        st.data.location_id = locs[0].id;
-      }
-      if (!(await svcOf(ctx.storeId, pick('id')))) return restart(ctx);
-      st.data.service_id = pick('id'); delete st.data.staff_id;
-      return askDate(ctx, st);
-    }
-    case 'days': return st.data.service_id ? askDate(ctx, st) : restart(ctx);
-    case 'svcpage': return st.data.location_id ? askService(ctx, st, Math.max(0, pick('p') || 0)) : restart(ctx);
+    case 'days': return st.data.location_id ? askDate(ctx, st) : restart(ctx);
     case 'date': {
-      if (!st.data.service_id) return restart(ctx);
+      if (!st.data.location_id) return restart(ctx);
       const date = ev.postback?.params?.date || p.get('d');
       if (!inHorizon(date, today())) return askDate(ctx, st);
       st.data.date = date;
-      return askTime(ctx, st);
-    }
-    case 'pickstaff': {
-      const loc = await locOf(ctx.storeId, st.data.location_id);
-      const svc = await svcOf(ctx.storeId, st.data.service_id);
-      if (!loc || !svc || !validDate(st.data.date)) return restart(ctx);
-      const busy = await busyFor(ctx.storeId, st.data.date);
-      const free = [];
-      for (const u of await bookableStaff(ctx.storeId, loc.id))
-        if ((await slotsOn(ctx.storeId, loc, svc, st.data.date, u.id, busy)).length) free.push(u);
-      return ctx.reply(quick('เลือกช่าง (เฉพาะคนที่มีเวลาว่างวันนั้น)', [pb('ใครก็ได้', 'a=staff&id=0', 'ใครก็ได้'), ...free.map((u) => pb(u.name, `a=staff&id=${u.id}`, u.name))]));
-    }
-    case 'staff': {
-      if (!validDate(st.data.date)) return restart(ctx);
-      const id = pick('id');
-      if (id && !(await bookableStaff(ctx.storeId, st.data.location_id)).some((u) => u.id === id)) return restart(ctx);
-      st.data.staff_id = id || null;
       return askTime(ctx, st);
     }
     case 'time': {
@@ -537,7 +587,7 @@ export async function handleCustomerEvent(ctx, ev) {
     }
     case 'ask': { // ask the shop: customer proposes a day + time
       const loc = await locOf(ctx.storeId, st.data.location_id);
-      if (!loc || !st.data.service_id) return restart(ctx);
+      if (!loc) return restart(ctx);
       const t = today();
       const day = validDate(st.data.date) ? st.data.date : t;
       return ctx.reply(quick('อยากได้วันไหน เวลาไหน? เลือกแล้วร้านจะยืนยันในแชทนี้', [{
@@ -547,11 +597,10 @@ export async function handleCustomerEvent(ctx, ev) {
     }
     case 'askat': {
       const m = String(ev.postback?.params?.datetime || '').match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/);
-      if (!m || !st.data.service_id) return restart(ctx);
+      if (!m || !st.data.location_id) return restart(ctx);
       if (!inHorizon(m[1], today()) || instantMs(m[1], m[2]) < Date.now() + LEAD_MIN * 60000)
         return ctx.reply(quick(`เลือกเวลาล่วงหน้าอย่างน้อย ${LEAD_MIN} นาที ภายใน ${ADVANCE_DAYS} วัน`, [askShopBtn('เลือกใหม่')]));
-      // A request carries no technician: whoever confirms takes it (after a free check).
-      st.data.date = m[1]; st.data.time = m[2]; st.data.request = true; delete st.data.staff_id;
+      st.data.date = m[1]; st.data.time = m[2]; st.data.request = true;
       return afterTime(ctx, cust, st);
     }
     case 'confirm': {
@@ -568,7 +617,7 @@ export async function handleCustomerEvent(ctx, ev) {
       if (!claimed) return ctx.reply(quick('รายการนี้ทำไปแล้ว ดูได้ที่ "นัดของฉัน"', MENU));
       const mid = memberId || (claimed.reg?.name ? await registerMember(ctx, claimed.reg) : null);
       if (!mid) return restart(ctx);
-      const r = await book(ctx.storeId, mid, claimed.data);
+      const r = await book(ctx.storeId, mid, claimed.data, ctx.userId);
       if (r.reason === 'ask_limit') return ctx.reply(quick(`ส่งคำขอถึงร้านได้วันละ ${MAX_ASKS_PER_DAY} ครั้ง — โทรหาร้านได้เลย`, MENU));
       if (r.reason === 'limit') return ctx.reply(quick(`มีนัดที่ยังไม่ถึงครบ ${MAX_OPEN_PER_MEMBER} นัดแล้ว ยกเลิกนัดเดิมใน "นัดของฉัน" ก่อนจองเพิ่ม`, MENU));
       if (!r.ok) {
@@ -576,10 +625,10 @@ export async function handleCustomerEvent(ctx, ev) {
         return askTime(ctx, { step: 'book', data: claimed.data }, quick('เวลานั้นเพิ่งมีคนจองไป เลือกเวลาใหม่ได้เลย'));
       }
       const extra = (await marketingConsent(mid)) ? [] : [consentOffer()];
-      // Every booking waits for a technician to confirm in the staff group (or iPad).
-      const sent = await notifyStaff(ctx, r.appt.location_id, requestMessage(r.appt), `appt:${r.appt.id}:request`);
+      // Every booking waits for a technician (staff group or iPad): card + details/photos in one push.
+      const sent = await notifyStaff(ctx, r.appt.location_id, [requestMessage(r.appt), requestDetail(r.appt, await refLinks(r.appt.id))], `appt:${r.appt.id}:request`);
       return ctx.reply(quick(sent
-        ? `ส่งคำขอให้ร้านแล้ว ⏳ ช่างจะยืนยันภายใน ${r.minutes} นาที\n${apptLine(r.appt)}`
+        ? `กำลังคอนเฟิร์มกับช่าง ⏳ จะแจ้งกลับในแชทนี้ภายใน ${r.minutes} นาที\n${apptLine(r.appt)}`
         : `บันทึกคำขอแล้ว ร้านจะเห็นในระบบของร้าน (ถ้าด่วนโทรหาร้านได้)\n${apptLine(r.appt)}`, [...extra, ...MENU]));
     }
     case 'stop':
@@ -620,6 +669,8 @@ export async function handleCustomerEvent(ctx, ev) {
       return ctx.reply(quick(granted ? 'รับข่าวสาร/โปรโมชันแล้ว ✅' : 'หยุดส่งข่าวสาร/โปรโมชันแล้ว (ยังได้แจ้งเตือนนัดตามปกติ)', MENU));
     }
   }
+  if (ev.type === 'message' && ev.message?.type === 'image')
+    return ctx.reply(quick('ส่งรูปลายได้ตอนจอง — กด "จองคิว" เลือกเวลา แล้วส่งรูปในขั้นเลือกงาน', MENU));
   return ctx.reply(quick('เลือกเมนูได้เลย', MENU));
 }
 
@@ -661,6 +712,13 @@ export async function tick() {
           AND a.notify_attempts < $1 AND (a.notify_next_at IS NULL OR a.notify_next_at <= now())
         ORDER BY a.id LIMIT 50`, [RETRY_BACKOFF_MIN.length])).rows;
     for (const u of untold) await notifyOutcome(u.store_id, u.id);
+    // Reference photos (PDPA): gone 30 days after the appointment, 7 days after
+    // it was rejected / expired / cancelled, or 1 day if never booked.
+    await q(`DELETE FROM booking_ref_image r
+              WHERE (r.appointment_id IS NULL AND r.created_at < now() - interval '1 day')
+                 OR EXISTS (SELECT 1 FROM appointment a WHERE a.id = r.appointment_id
+                              AND (a.ends_at < now() - interval '30 days'
+                                   OR (a.status IN ('rejected','expired','cancelled') AND a.decided_at < now() - interval '7 days')))`);
     // Remind once, only bookings made before the reminder window opened.
     const due = (await q(
       `UPDATE appointment a SET reminded_at=now()
@@ -690,7 +748,8 @@ router.get('/appointments', async (req, res) => {
   let locSql = '';
   if (req.query.location_id) { params.push(Number(req.query.location_id)); locSql = `AND a.location_id=$${params.length}`; }
   const rows = (await q(
-    `SELECT a.id, a.location_id, a.member_id, a.service_id, a.staff_user_id, a.starts_at, a.ends_at, a.status, a.source, a.expires_at,
+    `SELECT a.id, a.location_id, a.member_id, a.service_id, a.staff_user_id, a.starts_at, a.ends_at, a.status, a.source, a.expires_at, a.note,
+            ARRAY(SELECT r.token FROM booking_ref_image r WHERE r.appointment_id = a.id ORDER BY r.id) AS ref_tokens,
             s.name AS service_name, l.name AS location_name, u.name AS staff_name, m.name AS customer_name, m.phone AS customer_phone
        FROM appointment a JOIN location l ON l.id=a.location_id
        LEFT JOIN service s ON s.id=a.service_id LEFT JOIN app_user u ON u.id=a.staff_user_id LEFT JOIN member m ON m.id=a.member_id
@@ -873,7 +932,17 @@ router.post('/crm/push', owner, async (req, res) => {
   res.json({ recipients: to.length, sent });
 });
 
+// Public (no login): a reference photo by its unguessable token.
+export const publicRouter = express.Router();
+publicRouter.get('/r/:token', async (req, res) => {
+  const row = /^[A-Za-z0-9_-]{24}$/.test(req.params.token)
+    ? (await q('SELECT content_type, data FROM booking_ref_image WHERE token=$1', [req.params.token])).rows[0] : null;
+  if (!row) return res.status(404).send('not found');
+  res.set({ 'content-type': row.content_type, 'cache-control': 'private, max-age=3600', 'x-robots-tag': 'noindex', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' });
+  res.send(row.data);
+});
+
 export const crm = {
   init(deps) { d = deps; },
-  handleCustomerEvent, handleStaffGroupEvent, decideAppointment, tick, router,
+  handleCustomerEvent, handleStaffGroupEvent, decideAppointment, tick, router, publicRouter,
 };

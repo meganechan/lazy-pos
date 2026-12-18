@@ -36,6 +36,8 @@ export function createLineAdapter(env = {}) {
 // env. LINE_API_BASE overrides the host so e2e can point at a fake LINE server.
 
 export const LINE_API_BASE = process.env.LINE_API_BASE || 'https://api.line.me';
+// Message content (images a customer sends) is served from a separate host.
+export const LINE_API_DATA_BASE = process.env.LINE_API_DATA_BASE || process.env.LINE_API_BASE || 'https://api-data.line.me';
 
 // x-line-signature = base64(HMAC-SHA256(channel secret, raw request body)).
 export function verifyLineSignature(secret, rawBody, signature) {
@@ -90,6 +92,26 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
         if (e.status === 409 && retryKey) return { duplicate: true };
         throw e;
       }
+    },
+    // Bytes of an image/file a user sent: { data: Buffer, type }.
+    // Over maxBytes → throws { tooLarge } without reading the rest.
+    async content(messageId, maxBytes = Infinity) {
+      const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), 15000);
+      try {
+        const r = await fetch(`${LINE_API_DATA_BASE}/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+          signal: ac.signal, headers: { authorization: `Bearer ${accessToken}` },
+        });
+        if (!r.ok) throw Object.assign(new Error(`LINE content ${messageId} → ${r.status}`), { status: r.status });
+        const tooLarge = () => { ac.abort(); return Object.assign(new Error(`LINE content ${messageId} over ${maxBytes} bytes`), { tooLarge: true }); };
+        if (Number(r.headers.get('content-length')) > maxBytes) throw tooLarge();
+        const parts = []; let n = 0;
+        for await (const chunk of r.body) {
+          n += chunk.length;
+          if (n > maxBytes) throw tooLarge();
+          parts.push(chunk);
+        }
+        return { data: Buffer.concat(parts), type: (r.headers.get('content-type') || '').split(';')[0] };
+      } finally { clearTimeout(timer); }
     },
     // 1:1 friend's profile (displayName) — used to offer "use your LINE name".
     profile: (userId) => call('GET', `/v2/bot/profile/${encodeURIComponent(userId)}`),

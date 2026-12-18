@@ -40,6 +40,8 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(fetch(req));
     return;
   }
+  // Customer reference photos: never cached, never stored as the app page.
+  if (url.pathname.startsWith('/r/')) return;
 
   // App-shell navigations: NETWORK-FIRST so a fresh deploy is served on the next
   // open/refresh (the new index.html points at the new hashed assets). Cache the
