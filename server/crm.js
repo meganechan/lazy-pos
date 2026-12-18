@@ -436,9 +436,12 @@ export async function handleCustomerEvent(ctx, ev) {
       // Claim the summary atomically: of two quick taps (two webhooks) only one
       // gets the state back; the other sees it already taken.
       const claimed = (await q(
-        `UPDATE customer_line SET chat_state='{}'
-          WHERE store_id=$1 AND line_user_id=$2 AND state_expires_at > now()
-            AND chat_state->>'step'='book' AND chat_state->'data' ? 'time' RETURNING chat_state`,
+        // (self-join: RETURNING gives the new row, o keeps the state before it)
+        `UPDATE customer_line c SET chat_state='{}'
+           FROM customer_line o
+          WHERE c.store_id=$1 AND c.line_user_id=$2 AND o.store_id=c.store_id AND o.line_user_id=c.line_user_id
+            AND c.state_expires_at > now() AND c.chat_state->>'step'='book' AND c.chat_state->'data' ? 'time'
+          RETURNING o.chat_state`,
         [ctx.storeId, ctx.userId])).rows[0]?.chat_state;
       if (!claimed) return ctx.reply(quick('รายการนี้ทำไปแล้ว ดูได้ที่ "นัดของฉัน"', MENU));
       const r = await book(ctx.storeId, memberId, claimed.data);
