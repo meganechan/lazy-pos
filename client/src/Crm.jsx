@@ -44,7 +44,7 @@ export function Appointments({ flash }) {
               {a.customer_phone ? ` · ${a.customer_phone}` : ''} · {STATUS[a.status]}
               {a.status === 'pending' && a.expires_at ? ` (ตอบก่อน ${hm(a.expires_at)})` : ''}
             </div>
-            {a.note && <div className="meta" style={{ whiteSpace: 'pre-wrap' }}>{a.note}</div>}
+            {(a.note || a.service_name) && <div className="meta" style={{ whiteSpace: 'pre-wrap' }}>{a.note || a.service_name}</div>}
             {a.ref_tokens?.length > 0 && (
               <div className="meta">รูปจากลูกค้า: {a.ref_tokens.map((t, i) => <a key={t} href={`/r/${t}`} target="_blank" rel="noreferrer" style={{ marginRight: 8 }}>รูป {i + 1}</a>)}</div>
             )}

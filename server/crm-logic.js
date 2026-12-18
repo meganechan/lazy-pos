@@ -16,6 +16,7 @@ export const DEFAULT_BOOKING_MIN = 60;
 // Reference photos from the customer (shown to the staff group as links).
 export const REF_MAX_IMAGES = 4;
 export const REF_MAX_BYTES = 5 * 1024 * 1024;
+export const REF_MAX_PER_DAY = 8; // per customer per 24 h (booked or not)
 export const NOTE_MAX = 500;
 // Job guide (Tony 2026-12-19): one customer often has several things done, so
 // no single "service" question — tap any of these (toggle), then "เสร็จแล้ว".
@@ -26,19 +27,19 @@ export const JOBS = [
   ['hand', 'มือ', 60], ['foot', 'เท้า', 60], ['ext', 'ต่อเล็บ', 90],
   ['remove', 'ถอด/ล้าง', 30], ['spa', 'สปา', 45], ['unsure', 'ยังไม่แน่ใจ', 0],
 ];
-export const JOB_MAX_MIN = 240;
+export const JOB_MAX_MIN = 300; // every job together is 285
 export const cleanJobs = (keys) => JOBS.map(([k]) => k).filter((k) => (keys || []).includes(k));
 export function jobsMinutes(keys) {
   const sum = JOBS.filter(([k]) => (keys || []).includes(k)).reduce((n, [, , m]) => n + m, 0);
   return Math.min(JOB_MAX_MIN, sum || DEFAULT_BOOKING_MIN); // nothing / only "ยังไม่แน่ใจ" → default
 }
 export const jobsLabel = (keys) => JOBS.filter(([k]) => (keys || []).includes(k)).map(([, l]) => l).join(', ');
-export function jobsPicker(keys, images = 0) {
+export function jobsPicker(keys, images = 0, version = 0) {
   const sel = cleanJobs(keys);
   const head = sel.length ? `เลือกแล้ว: ${jobsLabel(sel)} (ประมาณ ${jobsMinutes(sel)} นาที)` : 'ยังไม่ได้เลือก';
   return quick(
-    `ทำอะไรบ้าง? กดได้หลายอย่าง แล้วกด "เสร็จแล้ว"\nพิมพ์รายละเอียด/ช่างที่อยากได้ หรือส่งรูปลายได้เลย\n${head}${images ? ` · รูป ${images}` : ''}`,
-    [...JOBS.map(([k, l]) => pb(`${sel.includes(k) ? '✓ ' : ''}${l}`, `a=job&k=${k}`, l)), pb('เสร็จแล้ว ›', 'a=jobsdone', 'เสร็จแล้ว')],
+    `ทำอะไรบ้าง? กดได้หลายอย่าง แล้วกด "เสร็จแล้ว"\nพิมพ์รายละเอียด/ช่างที่อยากได้ หรือส่งรูปลายได้เลย\n${PHOTO_NOTICE}\n${head}${images ? ` · รูป ${images}` : ''}`,
+    [...JOBS.map(([k, l]) => pb(`${sel.includes(k) ? '✓ ' : ''}${l}`, `a=job&k=${k}&v=${version}`, l)), pb('เสร็จแล้ว ›', 'a=jobsdone', 'เสร็จแล้ว')],
   );
 }
 export const MAX_OPEN_PER_MEMBER = 2; // open (upcoming) bookings one customer may hold
@@ -128,7 +129,9 @@ export const datePicker = (today) => ({
   action: { type: 'datetimepicker', label: 'เลือกวัน', data: 'a=date', mode: 'date', initial: today, min: today, max: addDays(today, ADVANCE_DAYS) },
 });
 
-export const PDPA_SHORT = 'ร้านเก็บชื่อ/เบอร์/LINE ID และรูปที่ส่งมา ไว้ใช้เรื่องนัดและแต้มเท่านั้น (รูปลบภายใน 30 วัน)';
+export const PDPA_SHORT = 'ร้านเก็บชื่อ/เบอร์/LINE ID ไว้ใช้เรื่องนัดและแต้มเท่านั้น';
+// Shown where photos are asked for (every customer, not only first-timers).
+export const PHOTO_NOTICE = 'รูปที่ส่ง: ให้ช่างดูลายเท่านั้น ลบหลังวันนัด 30 วัน (ยกเลิก/ไม่ได้จอง ลบภายใน 7 วัน)';
 export const consentOffer = () => pb('รับข่าวสาร/โปรจากร้าน', 'a=consent&v=1', 'รับข่าวสาร/โปรจากร้าน');
 
 // 'วันนี้' / 'พรุ่งนี้' / 'ศ. 19 ธ.ค.' for a YYYY-MM-DD business date.

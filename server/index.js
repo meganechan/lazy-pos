@@ -2532,6 +2532,7 @@ const BIND_CODE_TTL_MIN = 15;
 // ponytail: platform-wide env knob, not an owner setting (an owner could raise
 // their own cap and drain everyone); per-store override when a paid plan exists.
 const STAFF_STORE_PUSH_CAP = Number(process.env.LINE_STAFF_STORE_PUSH_CAP) || 150;
+if (!process.env.PUBLIC_BASE_URL) console.warn('[crm] PUBLIC_BASE_URL not set: staff group gets no photo links (photos still on the iPad)');
 crm.init({ pool, q, audit: (...a) => audit(...a), lineConfig: (id) => lineConfig(id), storeFeatures: (id) => storeFeatures(id), staffPush: (...a) => staffPush(...a), publicBaseUrl: process.env.PUBLIC_BASE_URL || null });
 
 async function ensureDefaultLocations(query) {

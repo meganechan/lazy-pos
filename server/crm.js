@@ -13,7 +13,7 @@ import {
   freeSlots, inHorizon, validDate, pointsFor, normalizePhone, cleanName, parseDecision, addDays,
   pb, quick, MENU, datePicker, apptLine, when, STATUS_TH, requestMessage,
   PDPA_SHORT, consentOffer, dayLabel, timeCard, ADVANCE_DAYS, LEAD_MIN, requestDetail,
-  DEFAULT_BOOKING_MIN, REF_MAX_IMAGES, REF_MAX_BYTES, NOTE_MAX, cleanJobs, jobsMinutes, jobsLabel, jobsPicker,
+  DEFAULT_BOOKING_MIN, REF_MAX_IMAGES, REF_MAX_BYTES, REF_MAX_PER_DAY, NOTE_MAX, cleanJobs, jobsMinutes, jobsLabel, jobsPicker,
   CANCEL_BEFORE_MIN, REMIND_BEFORE_MIN, CHAT_STATE_TTL_MIN, MAX_OPEN_PER_MEMBER,
 } from './crm-logic.js';
 
@@ -347,7 +347,7 @@ async function askTime(ctx, st, lead = null) {
 async function askJobs(ctx, st, lead = null) {
   st.step = 'jobs'; st.data.jobs ||= []; st.data.images ||= [];
   await setState(ctx.storeId, ctx.userId, st);
-  const m = jobsPicker(st.data.jobs, st.data.images.length);
+  const m = jobsPicker(st.data.jobs, st.data.images.length, st.data.jv || 0);
   return ctx.reply(lead ? [lead, m] : m);
 }
 // "เสร็จแล้ว": the picked time must still fit the summed minutes (requests skip
@@ -390,8 +390,15 @@ const afterTime = (ctx, cust, st) => (st.data.jobs_done ? jobsDone(ctx, cust, st
 // storage), served to the staff group by an unguessable link, purged by the tick.
 async function saveRefImage(ctx, st, messageId) {
   if ((st.data.images || []).length >= REF_MAX_IMAGES) return { ok: false, reason: 'too_many' };
+  // Per customer per 24 h, booked or not (book → cancel → repeat can't fill the DB).
+  const today24 = (await q(`SELECT count(*)::int n FROM booking_ref_image WHERE store_id=$1 AND line_user_id=$2 AND created_at > now() - interval '24 hours'`,
+    [ctx.storeId, ctx.userId])).rows[0].n;
+  if (today24 >= REF_MAX_PER_DAY) return { ok: false, reason: 'daily' };
   let content;
-  try { content = await ctx.client?.content?.(messageId); } catch (e) { console.error('[crm image]', ctx.storeId, e.message); }
+  try { content = await ctx.client?.content?.(messageId, REF_MAX_BYTES); } catch (e) {
+    console.error('[crm image]', ctx.storeId, e.message);
+    if (e.tooLarge) return { ok: false, reason: 'size' };
+  }
   if (!content?.data?.length) return { ok: false, reason: 'fetch' };
   if (content.data.length > REF_MAX_BYTES || !/^image\/(jpeg|png|webp)$/.test(content.type || '')) return { ok: false, reason: 'size' };
   const row = (await q(
@@ -475,9 +482,24 @@ async function notifyStaff(ctx, locationId, message, key) {
 
 // Customer 1:1 event (signature already verified by the webhook route).
 // ctx = { storeId, reply(msg), staffPush?(storeId, locationId, messages, key) }
-export async function handleCustomerEvent(ctx, ev) {
+// One customer's events run one at a time, in arrival order: LINE delivers each
+// photo of a multi-photo send (and a quick "เสร็จแล้ว") as its own webhook, and
+// every handler reads → changes → writes the chat state.
+// ponytail: in memory (one app instance) — use pg_advisory_lock on
+// (store, user) if the app ever runs several instances.
+const userQueues = new Map();
+export function handleCustomerEvent(ctx, ev) {
   const src = ev.source || {};
-  if (src.type !== 'user' || !src.userId) return;
+  if (src.type !== 'user' || !src.userId) return Promise.resolve();
+  const key = `${ctx.storeId}:${src.userId}`;
+  const run = (userQueues.get(key) || Promise.resolve()).then(() => handleOne(ctx, ev), () => handleOne(ctx, ev));
+  const tail = run.catch(() => {});
+  userQueues.set(key, tail);
+  tail.then(() => { if (userQueues.get(key) === tail) userQueues.delete(key); });
+  return run;
+}
+async function handleOne(ctx, ev) {
+  const src = ev.source || {};
   if (!(await bookingEnabled(ctx.storeId))) return;
   // LINE redelivers after timeouts; handle each webhookEventId once (same
   // table as the staff webhook; pruned there after 2 days).
@@ -523,6 +545,9 @@ export async function handleCustomerEvent(ctx, ev) {
   // Job step: toggles, free text (details / wanted technician) and photos.
   if (st.step === 'jobs') {
     if (a === 'job') {
+      // Buttons carry the picker version: a second tap on an old row is ignored.
+      if (p.get('v') != null && Number(p.get('v')) !== (st.data.jv || 0)) return askJobs(ctx, st);
+      st.data.jv = (st.data.jv || 0) + 1;
       const k = p.get('k'); const jobs = new Set(st.data.jobs || []);
       if (k === 'unsure') { jobs.clear(); jobs.add('unsure'); } else if (cleanJobs([k]).length) { jobs.delete('unsure'); jobs.has(k) ? jobs.delete(k) : jobs.add(k); }
       st.data.jobs = cleanJobs([...jobs]);
@@ -535,7 +560,7 @@ export async function handleCustomerEvent(ctx, ev) {
     if (ev.type === 'message' && ev.message?.type === 'image') {
       const r = await saveRefImage(ctx, st, ev.message.id);
       await setState(ctx.storeId, ctx.userId, st);
-      if (!r.ok) return askJobs(ctx, st, quick(r.reason === 'too_many' ? `ส่งรูปได้สูงสุด ${REF_MAX_IMAGES} รูป` : 'รับรูปนี้ไม่ได้ ลองส่งใหม่ หรือพิมพ์บอกแทน'));
+      if (!r.ok) return askJobs(ctx, st, quick({ too_many: `ส่งรูปได้สูงสุด ${REF_MAX_IMAGES} รูปต่อการจอง`, daily: `วันนี้ส่งรูปครบ ${REF_MAX_PER_DAY} รูปแล้ว พิมพ์บอกแทนได้`, size: 'รูปใหญ่เกิน 5 MB หรือไม่ใช่รูป ลองรูปอื่น' }[r.reason] || 'รับรูปนี้ไม่ได้ ลองส่งใหม่ หรือพิมพ์บอกแทน'));
       return askJobs(ctx, st);
     }
     if (a === 'jobsdone') return jobsDone(ctx, cust, st);
@@ -644,6 +669,8 @@ export async function handleCustomerEvent(ctx, ev) {
       return ctx.reply(quick(granted ? 'รับข่าวสาร/โปรโมชันแล้ว ✅' : 'หยุดส่งข่าวสาร/โปรโมชันแล้ว (ยังได้แจ้งเตือนนัดตามปกติ)', MENU));
     }
   }
+  if (ev.type === 'message' && ev.message?.type === 'image')
+    return ctx.reply(quick('ส่งรูปลายได้ตอนจอง — กด "จองคิว" เลือกเวลา แล้วส่งรูปในขั้นเลือกงาน', MENU));
   return ctx.reply(quick('เลือกเมนูได้เลย', MENU));
 }
 
@@ -911,7 +938,7 @@ publicRouter.get('/r/:token', async (req, res) => {
   const row = /^[A-Za-z0-9_-]{24}$/.test(req.params.token)
     ? (await q('SELECT content_type, data FROM booking_ref_image WHERE token=$1', [req.params.token])).rows[0] : null;
   if (!row) return res.status(404).send('not found');
-  res.set({ 'content-type': row.content_type, 'cache-control': 'private, max-age=3600', 'x-robots-tag': 'noindex', 'referrer-policy': 'no-referrer' });
+  res.set({ 'content-type': row.content_type, 'cache-control': 'private, max-age=3600', 'x-robots-tag': 'noindex', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' });
   res.send(row.data);
 });
 

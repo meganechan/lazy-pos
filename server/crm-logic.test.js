@@ -104,12 +104,14 @@ test('job guide: minutes add up, unsure/none = 60, capped; picker marks picks', 
   assert.equal(jobsMinutes([]), 60);
   assert.equal(jobsMinutes(['unsure']), 60);
   assert.equal(jobsMinutes(['hand', 'foot']), 120);
-  assert.equal(jobsMinutes(['hand', 'foot', 'ext', 'spa']), 240); // cap
+  assert.equal(jobsMinutes(['hand', 'foot', 'ext', 'remove', 'spa']), 285); // every job fits under the 300 cap
   assert.deepEqual(cleanJobs(['foot', 'bogus', 'hand']), ['hand', 'foot']);
   const m = jobsPicker(['hand'], 2);
   assert.ok(m.quickReply.items.length <= 13);
   assert.equal(m.quickReply.items[0].action.label, '✓ มือ');
   assert.equal(m.quickReply.items.at(-1).action.data, 'a=jobsdone');
+  assert.match(m.quickReply.items[0].action.data, /&v=0$/); // picker version on toggles
+  assert.match(m.text, /ลบหลังวันนัด 30 วัน/); // photo notice where photos are asked for
   assert.match(m.text, /ประมาณ 60 นาที/); assert.match(m.text, /รูป 2/);
   const d = requestDetail({ id: 9, note: 'มือ — ลายดอกไม้ อยากได้ช่างกร' }, ['https://x/r/abc']);
   assert.match(d.text, /ลายดอกไม้/); assert.match(d.text, /https:\/\/x\/r\/abc/);

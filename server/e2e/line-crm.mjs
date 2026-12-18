@@ -25,7 +25,13 @@ const fake = http.createServer((req, res) => {
     calls.push({ path: req.url, auth: req.headers.authorization, body: b, failed: !!fail, retryKey: req.headers['x-line-retry-key'] });
     res.statusCode = fail || 200;
     res.setHeader('content-type', 'application/json');
-    if (/^\/v2\/bot\/message\/[^/]+\/content$/.test(req.url)) { res.setHeader('content-type', 'image/jpeg'); return res.end('JPEGDATA'); }
+    const img = req.url.match(/^\/v2\/bot\/message\/([^/]+)\/content$/);
+    if (img) {
+      res.setHeader('content-type', 'image/jpeg');
+      if (img[1].startsWith('big')) return res.end(Buffer.alloc(6 * 1024 * 1024)); // over 5 MB, streamed
+      if (img[1].startsWith('slow')) return setTimeout(() => res.end('JPEGDATA'), 400);
+      return res.end('JPEGDATA');
+    }
     res.end(req.url.startsWith('/v2/bot/profile/') ? JSON.stringify({ displayName: 'ชื่อไลน์ ' + req.url.slice(-2) }) : '{}');
   });
 });
@@ -498,7 +504,10 @@ try {
     const card = await toTime(user(13), mainLoc.id);
     let m = await say(postback(user(13), `a=time&t=${cardTimes(card)[0]}`));
     assert.match(m.text, /ยังไม่ได้เลือก/);
-    m = await say(postback(user(13), 'a=job&k=hand'));
+    assert.match(m.text, /รูปที่ส่ง: ให้ช่างดูลายเท่านั้น ลบหลังวันนัด 30 วัน/); // members see the photo rule too
+    m = await say(postback(user(13), 'a=job&k=hand&v=0'));
+    m = await say(postback(user(13), 'a=job&k=hand&v=0')); // double tap on the same row: ignored
+    assert.match(m.text, /เลือกแล้ว: มือ/);
     m = await say(postback(user(13), 'a=job&k=foot'));
     assert.match(m.text, /มือ, เท้า \(ประมาณ 120 นาที\)/); assert.equal(m.quickReply.items[0].action.label, '✓ มือ');
     m = await say(postback(user(13), 'a=job&k=foot')); // toggle off
@@ -521,6 +530,7 @@ try {
     assert.ok(link, detail);
     const img = await fetch(base + link[1]);
     assert.equal(img.status, 200); assert.equal(img.headers.get('content-type'), 'image/jpeg');
+    assert.equal(img.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(Buffer.from(await img.arrayBuffer()).toString(), 'JPEGDATA');
     assert.equal((await fetch(base + '/r/' + 'x'.repeat(24))).status, 404);
     // iPad list shows the note + photo token.
@@ -530,6 +540,36 @@ try {
     await db.query("UPDATE appointment SET status='cancelled', decided_at=now() - interval '8 days' WHERE id=$1", [appt.id]);
     for (let i = 0; i < 30 && (await db.query('SELECT 1 FROM booking_ref_image WHERE appointment_id=$1', [appt.id])).rows.length; i++) await sleep(100);
     assert.equal((await db.query('SELECT count(*)::int n FROM booking_ref_image WHERE appointment_id=$1', [appt.id])).rows[0].n, 0);
+  });
+
+  test('photos sent together (separate webhooks, slow downloads) are all kept; a quick เสร็จแล้ว waits for them', async () => {
+    await register(user(15), 'โอ');
+    const card = await toTime(user(15), mainLoc.id);
+    await say(postback(user(15), `a=time&t=${cardTimes(card)[0]}`));
+    const photo = (id) => ev(user(15), { type: 'message', message: { type: 'image', id } });
+    const done = postback(user(15), 'a=jobsdone');
+    const before = calls.length;
+    await Promise.all([hook([photo('slow1')]), hook([photo('slow2')]), hook([photo('slow3')]),
+      new Promise((r) => setTimeout(r, 50)).then(() => hook([done]))]);
+    const sum = calls.slice(before).find((c) => c.path === '/v2/bot/message/reply' && c.body.replyToken === done.replyToken).body.messages[0];
+    assert.match(sum.text, /รูป 3/); // the summary came after all three photos
+    assert.match((await say(postback(user(15), 'a=confirm'))).text, /กำลังคอนเฟิร์มกับช่าง/); // not "already done"
+    const id = (await db.query("SELECT a.id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 ORDER BY a.id DESC LIMIT 1", [user(15)])).rows[0].id;
+    assert.equal((await db.query('SELECT count(*)::int n FROM booking_ref_image WHERE appointment_id=$1', [id])).rows[0].n, 3);
+  });
+
+  test('photo limits: over 5 MB refused without storing; 8 per customer per day; photo outside booking gets a hint', async () => {
+    await register(user(16), 'พี');
+    assert.match((await say(ev(user(16), { type: 'message', message: { type: 'image', id: 'x1' } }))).text, /ส่งรูปลายได้ตอนจอง/);
+    const card = await toTime(user(16), mainLoc.id);
+    await say(postback(user(16), `a=time&t=${cardTimes(card)[0]}`));
+    const r = await say(ev(user(16), { type: 'message', message: { type: 'image', id: 'big1' } }));
+    assert.match(r.text, /ใหญ่เกิน 5 MB/);
+    assert.equal((await db.query('SELECT count(*)::int n FROM booking_ref_image WHERE line_user_id=$1', [user(16)])).rows[0].n, 0);
+    // 8 photos already today (e.g. book → cancel → repeat): the next one is refused.
+    for (let i = 0; i < 8; i++) await db.query("INSERT INTO booking_ref_image (store_id, line_user_id, token, content_type, data) VALUES (1,$1,$2,'image/jpeg','x')", [user(16), 'tok' + i + 'x'.repeat(20)]);
+    assert.match((await say(ev(user(16), { type: 'message', message: { type: 'image', id: 'ok9' } }))).text, /ครบ 8 รูป/);
+    await say(postback(user(16), 'a=stop'));
   });
 
   test('picked jobs longer than the chosen time allows → pick a new time for that length', async () => {

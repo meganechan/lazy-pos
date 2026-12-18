@@ -94,12 +94,24 @@ export function createLineClient({ accessToken, apiBase = LINE_API_BASE }) {
       }
     },
     // Bytes of an image/file a user sent: { data: Buffer, type }.
-    async content(messageId) {
-      const r = await fetch(`${LINE_API_DATA_BASE}/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
-        signal: AbortSignal.timeout(15000), headers: { authorization: `Bearer ${accessToken}` },
-      });
-      if (!r.ok) throw Object.assign(new Error(`LINE content ${messageId} → ${r.status}`), { status: r.status });
-      return { data: Buffer.from(await r.arrayBuffer()), type: (r.headers.get('content-type') || '').split(';')[0] };
+    // Over maxBytes → throws { tooLarge } without reading the rest.
+    async content(messageId, maxBytes = Infinity) {
+      const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), 15000);
+      try {
+        const r = await fetch(`${LINE_API_DATA_BASE}/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+          signal: ac.signal, headers: { authorization: `Bearer ${accessToken}` },
+        });
+        if (!r.ok) throw Object.assign(new Error(`LINE content ${messageId} → ${r.status}`), { status: r.status });
+        const tooLarge = () => { ac.abort(); return Object.assign(new Error(`LINE content ${messageId} over ${maxBytes} bytes`), { tooLarge: true }); };
+        if (Number(r.headers.get('content-length')) > maxBytes) throw tooLarge();
+        const parts = []; let n = 0;
+        for await (const chunk of r.body) {
+          n += chunk.length;
+          if (n > maxBytes) throw tooLarge();
+          parts.push(chunk);
+        }
+        return { data: Buffer.concat(parts), type: (r.headers.get('content-type') || '').split(';')[0] };
+      } finally { clearTimeout(timer); }
     },
     // 1:1 friend's profile (displayName) — used to offer "use your LINE name".
     profile: (userId) => call('GET', `/v2/bot/profile/${encodeURIComponent(userId)}`),
