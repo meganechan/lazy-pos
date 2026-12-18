@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { freeSlots, openWindow, inHorizon, pointsFor, normalizePhone, parseDecision, quick, pb, requestMessage, instantOf } from './crm-logic.js';
+import { freeSlots, openWindow, inHorizon, pointsFor, normalizePhone, parseDecision, quick, pb, requestMessage, instantOf, dayLabel, timeCard, serviceCarousel } from './crm-logic.js';
 
 // RM main: daily 11:00 (close varies → null), closed Wednesday.
 const main = { id: 1, active: true, closed_dates: ['2026-12-31'],
@@ -70,4 +70,28 @@ test('LINE limits: ≤13 quick replies, labels ≤20, template text ≤160', () 
   const r = requestMessage({ id: 9, starts_at: '2026-12-18T05:00:00Z', expires_at: '2026-12-18T04:30:00Z', service_name: 'x'.repeat(200), customer_name: 'a', location_name: 'b' });
   assert.ok(r.template.text.length <= 160);
   assert.deepEqual(r.template.actions.map((a) => a.text), ['ยืนยัน #9', 'ปฏิเสธ #9']);
+});
+
+test('day labels', () => {
+  assert.equal(dayLabel('2026-12-18', '2026-12-18'), 'วันนี้');
+  assert.equal(dayLabel('2026-12-19', '2026-12-18'), 'พรุ่งนี้');
+  assert.match(dayLabel('2026-12-21', '2026-12-18'), /21/);
+});
+
+test('time card: all times, grouped, rows of 4, under the 30 KB flex limit', () => {
+  const times = Array.from({ length: 40 }, (_, i) => `${String(10 + Math.floor(i / 4)).padStart(2, '0')}:${['00', '15', '30', '45'][i % 4]}`);
+  const c = timeCard({ title: 't', subtitle: 's', times, footer: [['เลือกช่าง', 'a=pickstaff']] });
+  const json = JSON.stringify(c);
+  assert.ok(json.length < 30000, String(json.length));
+  assert.equal((json.match(/a=time&t=/g) || []).length, 40);
+  const rows = c.contents.body.contents.filter((x) => x.type === 'box');
+  assert.ok(rows.every((r) => r.contents.length === 4));
+  assert.deepEqual(c.contents.body.contents.filter((x) => x.type === 'text' && x.size === 'xs' && x.color).map((x) => x.text).slice(1), ['เช้า', 'บ่าย', 'เย็น']);
+});
+
+test('service carousel ≤ 12 bubbles; request card says it is outside the schedule', () => {
+  const svcs = Array.from({ length: 15 }, (_, i) => ({ id: i, name: 'S' + i, base_price: 350, duration_min: 30 }));
+  assert.equal(serviceCarousel(svcs).contents.contents.length, 12);
+  const r = requestMessage({ id: 3, source: 'line_request', starts_at: '2026-12-18T08:00:00Z', expires_at: '2026-12-18T07:30:00Z', service_name: 'x', customer_name: 'a', location_name: 'b', staff_name: null });
+  assert.match(r.template.text, /ลูกค้าขอเวลา/);
 });

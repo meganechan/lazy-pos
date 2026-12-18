@@ -476,3 +476,7 @@ ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notify_attempts INTEGER NOT NUL
 ALTER TABLE appointment ADD COLUMN IF NOT EXISTS notify_next_at TIMESTAMPTZ;
 ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS batch_id TEXT;
 ALTER TABLE crm_push_recipient ADD COLUMN IF NOT EXISTS failed BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- §CRM-1 booking UX (2026-12-18): "ask the shop" requests have no technician
+-- until someone confirms (the confirmer takes it).
+ALTER TABLE appointment ALTER COLUMN staff_user_id DROP NOT NULL;

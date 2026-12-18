@@ -36,7 +36,7 @@ export function Appointments({ flash }) {
           <div className="grow">
             <div className="name">{hm(a.starts_at)}–{hm(a.ends_at)} · {a.customer_name || '-'}</div>
             <div className="meta">
-              #{a.id} {a.service_name} · {a.staff_name} · {a.location_name}
+              #{a.id} {a.service_name} · {a.staff_name || "ยังไม่ระบุช่าง"} · {a.location_name}
               {a.customer_phone ? ` · ${a.customer_phone}` : ''} · {STATUS[a.status]}
               {a.status === 'pending' && a.expires_at ? ` (ตอบก่อน ${hm(a.expires_at)})` : ''}
             </div>
