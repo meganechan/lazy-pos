@@ -208,7 +208,7 @@ try {
     await register(user(4), 'ดี');
     await toConfirm(user(4), second.id, 0, '15:00');
     const m = await say(postback(user(4), 'a=confirm'));
-    assert.match(m.text, /ร้านจะยืนยันภายใน 30 นาที/);
+    assert.match(m.text, /ร้านจะตอบภายใน 30 นาที/);
     const a = (await db.query("SELECT id, status, expires_at FROM appointment WHERE location_id=$1", [second.id])).rows[0];
     assert.equal(a.status, 'pending'); assert.ok(a.expires_at > new Date());
     // Request card went to that branch's staff group through the owo bot, with message actions.
@@ -352,7 +352,7 @@ try {
     await register(user(6), 'เอฟ');
     for (const t of ['10:00', '10:30']) {
       await toConfirm(user(6), second.id, 0, t);
-      assert.match((await say(postback(user(6), 'a=confirm'))).text, /ส่งคำขอแล้ว/);
+      assert.match((await say(postback(user(6), 'a=confirm'))).text, /ส่งคำขอให้ร้านแล้ว/);
     }
     await toConfirm(user(6), second.id, 0, '11:30');
     assert.match((await say(postback(user(6), 'a=confirm'))).text, /ครบ 2 นัด/);
@@ -441,7 +441,7 @@ try {
     const before = calls.length;
     await Promise.all([hook([e1]), hook([e2])]);
     const replies = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply').map((c) => c.body.messages[0].text);
-    assert.equal(replies.filter((t) => /ส่งคำขอแล้ว/.test(t)).length, 1, replies.join(' | '));
+    assert.equal(replies.filter((t) => /ส่งคำขอให้ร้านแล้ว/.test(t)).length, 1, replies.join(' | '));
     assert.equal(replies.filter((t) => /ทำไปแล้ว/.test(t)).length, 1, replies.join(' | '));
     const n = (await db.query('SELECT count(*)::int n FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1', [user(8)])).rows[0].n;
     assert.equal(n, 1);

@@ -129,7 +129,7 @@ async function book(storeId, memberId, s, source = 'line') {
     if (!slot) { await tx('ROLLBACK'); return { ok: false, reason: 'taken' }; }
     // "Anyone": the free technician with the fewest held appointments that day.
     const busy = await busyFor(storeId, s.date, tx);
-    const load = (id) => busy.filter((b) => b.staff_user_id === id).length;
+    const load = (id) => busy.filter((b) => b.staff_user_id === id && businessClock(new Date(b.starts_at)).day === s.date).length;
     const staffId = [...slot.staffIds].sort((x, y) => load(x) - load(y) || x - y)[0];
     const approval = loc.mode === 'approval';
     const row = (await tx(
