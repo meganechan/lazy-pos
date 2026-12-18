@@ -593,8 +593,8 @@ try {
     await sleep(600);
     assert.equal(pushesTo(user(8)).filter((c) => /คอนเฟิร์มนัดแล้ว/.test(c.body.messages[0].text)).length, 0);
     // Feature off: a due retry waits; feature back on: it goes out.
+    await put('/api/platform/features', { features: { line_booking: false } }); // off first, then make it due (no tick in between)
     await db.query('UPDATE appointment SET notify_attempts=1, notify_next_at=now() WHERE id=$1', [id]);
-    await put('/api/platform/features', { features: { line_booking: false } });
     await sleep(600);
     assert.equal(pushesTo(user(8)).filter((c) => /คอนเฟิร์มนัดแล้ว/.test(c.body.messages[0].text)).length, 0);
     await put('/api/platform/features', { features: { line_booking: true } });
