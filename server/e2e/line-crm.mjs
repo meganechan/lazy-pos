@@ -60,7 +60,7 @@ await request('/api/users', { name: 'ช่างบี', role: 'staff', pin: '4
 // Staff group of the approval branch on the owo bot (bound by the lazy-pos-line flow in real use).
 await db.query('INSERT INTO line_staff_group (group_id, store_id, location_id) VALUES ($1,1,$2)', ['Cstaff2', second.id]);
 await db.query("INSERT INTO line_staff_group (group_id, store_id) VALUES ('Cstaff1',1)"); // store-wide → main branch
-const groupPush = (g, re) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === g && re.test(c.body.messages[0].text || ''));
+const groupPush = (g, re) => calls.filter((c) => c.path === '/v2/bot/message/push' && c.body.to === g && re.test(c.body.messages[0].text || c.body.messages[0].template?.text || ''));
 const staff = (await db.query("SELECT id, name FROM app_user WHERE role='staff' ORDER BY id")).rows;
 assert.ok(staff.length >= 2);
 const svc = (await db.query("SELECT id, duration_min FROM service WHERE store_id=1 AND active AND NOT COALESCE(is_addon,false) ORDER BY id LIMIT 1")).rows[0];
@@ -174,21 +174,24 @@ try {
     await say(postback(user(1), 'a=stop'));
   });
 
-  test('direct booking confirms; same slot is then gone', async () => {
+  test('no auto-confirm: booking waits; owner cannot confirm; a technician confirms; slot held meanwhile', async () => {
     await toConfirm(user(1), mainLoc.id, staff[0].id, '11:00');
     const m = await say(postback(user(1), 'a=confirm'));
-    assert.match(m.text, /จองแล้ว ✅/);
-    const a = (await db.query("SELECT status, staff_user_id FROM appointment WHERE location_id=$1", [mainLoc.id])).rows;
-    assert.deepEqual(a, [{ status: 'confirmed', staff_user_id: staff[0].id }]);
-    assert.equal(pushesTo(user(1)).length, 0); // reply only, no push
-    // Direct booking notice to the staff group (default on, Tony 2026-12-18).
-    const notice = groupPush('Cstaff1', /นัดใหม่/);
-    assert.equal(notice.length, 1);
-    assert.equal(notice[0].auth, 'Bearer owo-staff-token');
-    assert.match(notice[0].body.messages[0].text, /แอน/);
+    assert.match(m.text, /ส่งคำขอให้ร้านแล้ว/); assert.match(m.text, /ช่างจะยืนยันภายใน 30 นาที/);
+    const a = (await db.query("SELECT id, status, staff_user_id FROM appointment WHERE location_id=$1", [mainLoc.id])).rows;
+    assert.deepEqual(a.map((x) => [x.status, x.staff_user_id]), [['pending', staff[0].id]]);
+    // Request card to the staff group (main branch → store-wide group).
+    const card = groupPush('Cstaff1', /คำขอจอง/);
+    assert.equal(card.length, 1); assert.equal(card[0].auth, 'Bearer owo-staff-token');
+    assert.match(card[0].body.messages[0].template.text, /ชื่อไลน์ 01|แอน/);
+    // Owner (not a technician) cannot confirm; the technician does.
+    const own = await request(`/api/appointments/${a[0].id}/confirm`, {});
+    assert.equal(own.status, 409); assert.equal(own.body.error, 'not_technician');
+    assert.equal((await request(`/api/appointments/${a[0].id}/confirm`, { staff_user_id: staff[0].id })).status, 200);
+    assert.equal(pushesTo(user(1)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 1);
     await register(user(2), 'บี');
-    const card = await toTime(user(2), mainLoc.id, staff[0].id);
-    assert.ok(!cardTimes(card).includes('11:00'));
+    const t = await toTime(user(2), mainLoc.id, staff[0].id);
+    assert.ok(!cardTimes(t).includes('11:00'));
     await say(postback(user(2), 'a=stop'));
   });
 
@@ -201,21 +204,22 @@ try {
     await Promise.all([hook([e2]), hook([e3])]);
     const raw = calls.slice(before).filter((c) => c.path === '/v2/bot/message/reply');
     const replies = raw.map((c) => c.body.messages[0].text);
-    assert.equal(replies.filter((t) => /จองแล้ว/.test(t)).length, 1, replies.join(' | '));
+    assert.equal(replies.filter((t) => /ส่งคำขอให้ร้านแล้ว/.test(t)).length, 1, replies.join(' | '));
     // The loser: one reply (one reply token) carrying "just taken" + a fresh time card.
     const lost = raw.find((c) => /เพิ่งมีคนจอง/.test(c.body.messages[0].text || ''));
     assert.ok(lost, replies.join(' | '));
     assert.equal(lost.body.messages.length, 2); assert.equal(lost.body.messages[1].type, 'flex');
     assert.equal(raw.length, 2);
-    const n = (await db.query("SELECT count(*)::int n FROM appointment WHERE staff_user_id=$1 AND status='confirmed'", [staff[1].id])).rows[0].n;
-    assert.equal(n, 1);
+    const won = (await db.query("SELECT id FROM appointment WHERE staff_user_id=$1 AND status='pending'", [staff[1].id])).rows;
+    assert.equal(won.length, 1);
+    assert.equal((await request(`/api/appointments/${won[0].id}/confirm`, { staff_user_id: staff[1].id })).status, 200);
   });
 
   test('approval location: pending, concurrent confirm/reject has one winner, customer pushed once', async () => {
     await register(user(4), 'ดี');
     await toConfirm(user(4), second.id, 0, '15:00');
     const m = await say(postback(user(4), 'a=confirm'));
-    assert.match(m.text, /ร้านจะตอบภายใน 30 นาที/);
+    assert.match(m.text, /ช่างจะยืนยันภายใน 30 นาที/);
     const a = (await db.query("SELECT id, status, expires_at FROM appointment WHERE location_id=$1", [second.id])).rows[0];
     assert.equal(a.status, 'pending'); assert.ok(a.expires_at > new Date());
     // Request card went to that branch's staff group through the owo bot, with message actions.
@@ -223,9 +227,10 @@ try {
     assert.equal(card.length, 1);
     assert.equal(card[0].auth, 'Bearer owo-staff-token');
     assert.deepEqual(card[0].body.messages[0].template.actions.map((x) => x.text), [`ยืนยัน #${a.id}`, `ปฏิเสธ #${a.id}`]);
-    const [c, r] = await Promise.all([request(`/api/appointments/${a.id}/confirm`, {}), request(`/api/appointments/${a.id}/reject`, {})]);
+    const tech = { staff_user_id: staff[0].id };
+    const [c, r] = await Promise.all([request(`/api/appointments/${a.id}/confirm`, tech), request(`/api/appointments/${a.id}/reject`, {})]);
     assert.deepEqual([c.status, r.status].sort(), [200, 409]);
-    assert.equal((await request(`/api/appointments/${a.id}/confirm`, {})).status, 409); // late double click
+    assert.equal((await request(`/api/appointments/${a.id}/confirm`, tech)).status, 409); // late double click
     const p = pushesTo(user(4));
     assert.equal(p.length, 1);
     assert.match(p[0].body.messages[0].text, c.status === 200 ? /ยืนยันนัดแล้ว/ : /ไม่สะดวก/);
@@ -344,9 +349,7 @@ try {
     assert.equal(pushesTo(user(3)).filter((c) => /ยืนยันนัดแล้ว|ไม่สะดวก/.test(c.body.messages[0].text)).length, 1);
   });
 
-  test('approval branch always notifies; customer cancelling a pending request tells the group', async () => {
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: second.id, mode: 'approval', approval_minutes: 30, notify_staff: false }] })).status, 200);
-    assert.equal((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === second.id).notify_staff, true);
+  test('customer cancelling a pending request tells the group', async () => {
     await register(user(7), 'จี');
     await toConfirm(user(7), second.id, 0, '12:00');
     await say(postback(user(7), 'a=confirm'));
@@ -368,8 +371,8 @@ try {
   });
 
   test('staff picked per branch: only they are offered and booked there', async () => {
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [staff[1].id] }] })).status, 200);
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [999999] }] })).status, 400);
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [staff[1].id] }] })).status, 200);
+    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [999999] }] })).status, 400);
     assert.deepEqual((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === mainLoc.id).staff_ids, [staff[1].id]);
     await toTime(user(7), mainLoc.id, 0);
     const picker = await say(postback(user(7), 'a=pickstaff'));
@@ -377,9 +380,9 @@ try {
     assert.match((await say(postback(user(7), `a=staff&id=${staff[0].id}`))).text, /เริ่มใหม่/); // not offered here
     await toConfirm(user(7), mainLoc.id, 0, '19:00');
     await say(postback(user(7), 'a=confirm'));
-    const a = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='confirmed'", [user(7)])).rows[0];
+    const a = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 AND a.status='pending'", [user(7)])).rows[0];
     assert.equal(a.staff_user_id, staff[1].id);
-    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [] }] });
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [] }] });
   });
 
   test('anyone = least-booked technician; walk-in work today blocks that technician', async () => {
@@ -398,7 +401,7 @@ try {
     const got = (await db.query("SELECT a.staff_user_id FROM appointment a JOIN customer_line cl ON cl.member_id=a.member_id WHERE cl.line_user_id=$1 ORDER BY a.id DESC LIMIT 1", [user(9)])).rows[0].staff_user_id;
     assert.equal(got, l0 <= l1 ? staff[0].id : staff[1].id);
     // Today: a bill in progress on staff[1] for 4 h → staff[1] offers no time in that window.
-    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [staff[1].id] }] });
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [staff[1].id] }] });
     await db.query("INSERT INTO ticket (store_id, assigned_user_id, status, started_at, est_minutes, location_id) VALUES (1,$1,'in_progress',now(),240,$2)", [staff[1].id, mainLoc.id]);
     const { rows: [{ hhmm }] } = await db.query("SELECT to_char(now() AT TIME ZONE 'Asia/Bangkok' + interval '1 hour', 'HH24:MI') hhmm");
     await say(postback(user(9), 'a=book'));
@@ -409,7 +412,7 @@ try {
     assert.deepEqual(blocked, [], JSON.stringify(cardTimes(todayCard)));
     await say(postback(user(9), 'a=stop'));
     await db.query("UPDATE ticket SET status='closed', closed_at=now() WHERE assigned_user_id=$1 AND status='in_progress'", [staff[1].id]);
-    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', staff_ids: [] }] });
+    await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, staff_ids: [] }] });
   });
 
   test('no free time in the system → ask the shop: request to the staff group, confirmer takes it', async () => {
@@ -517,7 +520,8 @@ try {
     await say(postback(user(8), 'a=confirm'));
     const id = (await db.query("SELECT id FROM appointment WHERE status='pending' ORDER BY id DESC LIMIT 1")).rows[0].id;
     failOnce.set(`push:${user(8)}`, 403); // token revoked
-    assert.equal((await request(`/api/appointments/${id}/confirm`, {})).status, 200);
+    const assigned = (await db.query('SELECT staff_user_id FROM appointment WHERE id=$1', [id])).rows[0].staff_user_id;
+    assert.equal((await request(`/api/appointments/${id}/confirm`, { staff_user_id: assigned })).status, 200);
     const row = (await db.query('SELECT notified_status, notify_attempts FROM appointment WHERE id=$1', [id])).rows[0];
     assert.deepEqual(row, { notified_status: null, notify_attempts: 4 }); // given up, no retry
     await db.query('UPDATE appointment SET notify_next_at=now() WHERE id=$1', [id]);
@@ -531,15 +535,6 @@ try {
     await put('/api/platform/features', { features: { line_booking: true } });
     for (let i = 0; i < 30 && !pushesTo(user(8)).some((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)); i++) await sleep(100);
     assert.equal(pushesTo(user(8)).filter((c) => /ยืนยันนัดแล้ว/.test(c.body.messages[0].text)).length, 1);
-  });
-
-  test('per-branch toggle off: direct booking posts nothing to the group', async () => {
-    assert.equal((await put('/api/booking/settings', { locations: [{ location_id: mainLoc.id, mode: 'direct', notify_staff: false }] })).status, 200);
-    assert.equal((await request('/api/booking/settings')).body.locations.find((l) => l.location_id === mainLoc.id).notify_staff, false);
-    const before = groupPush('Cstaff1', /นัดใหม่/).length;
-    await toConfirm(user(5), mainLoc.id, 0, '18:00');
-    assert.match((await say(postback(user(5), 'a=confirm'))).text, /จองแล้ว/);
-    assert.equal(groupPush('Cstaff1', /นัดใหม่/).length, before);
   });
 
   test('staff cannot change booking settings or push promos; feature off = bot silent', async () => {

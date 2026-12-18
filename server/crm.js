@@ -30,8 +30,10 @@ async function bahtPerPoint(storeId) {
 }
 async function bookableLocations(storeId) {
   return (await q(
-    `SELECT l.*, COALESCE(lb.mode,'direct') AS mode, COALESCE(lb.approval_minutes,30) AS approval_minutes,
-            (COALESCE(lb.mode,'direct')='approval' OR COALESCE(lb.notify_staff,true)) AS notify_staff
+    // Every booking waits for a technician (Tony 2026-12-19), so every branch is
+    // "approval" and always tells the staff group; location_booking.mode /
+    // notify_staff are kept in the table but no longer change anything.
+    `SELECT l.*, 'approval' AS mode, COALESCE(lb.approval_minutes,30) AS approval_minutes, true AS notify_staff
        FROM location l LEFT JOIN location_booking lb ON lb.location_id = l.id
       WHERE l.store_id=$1 AND l.active ORDER BY l.is_default DESC, l.id`, [storeId])).rows;
 }
@@ -59,11 +61,11 @@ async function bookableServices(storeId) {
 async function busyFor(storeId, date, query = q) {
   // Whole business day ± 1 day margin; overlap is checked precisely in freeSlots.
   return (await query(
-    `SELECT a.staff_user_id, a.starts_at, a.ends_at FROM appointment a
+    `SELECT a.id, a.staff_user_id, a.starts_at, a.ends_at FROM appointment a
       WHERE a.store_id=$1 AND ${HOLDS} AND a.staff_user_id IS NOT NULL
         AND a.starts_at < ($2::date + 2)::timestamptz AND a.ends_at > ($2::date - 1)::timestamptz
      UNION ALL
-     SELECT t.assigned_user_id, COALESCE(t.started_at, now()),
+     SELECT NULL::int, t.assigned_user_id, COALESCE(t.started_at, now()),
             GREATEST(COALESCE(t.started_at, now()) + make_interval(mins => COALESCE(t.est_minutes, 30)),
                      now() + CASE WHEN t.status='in_progress' THEN interval '15 minutes' ELSE interval '0' END)
        FROM ticket t
@@ -131,7 +133,8 @@ async function book(storeId, memberId, s, source = 'line') {
     const busy = await busyFor(storeId, s.date, tx);
     const load = (id) => busy.filter((b) => b.staff_user_id === id && businessClock(new Date(b.starts_at)).day === s.date).length;
     const staffId = [...slot.staffIds].sort((x, y) => load(x) - load(y) || x - y)[0];
-    const approval = loc.mode === 'approval';
+    // Tony 2026-12-19: never confirmed automatically — a technician confirms every booking.
+    const approval = true;
     const row = (await tx(
       `INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source, expires_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $8='pending' THEN now() + make_interval(mins => $10::int) END)
@@ -195,14 +198,17 @@ export async function decideAppointment({ storeId, appointmentId, decision, staf
     else if (cur.status !== 'pending' || !(new Date(cur.expires_at) > new Date()))
       result = { ok: false, reason: cur.status === 'pending' || cur.status === 'expired' ? 'expired' : 'already_decided' };
     else {
+      // Only a technician confirms (Tony 2026-12-19): an active staff bookable
+      // at that branch, free for the whole time apart from this booking. They
+      // take it — also when the system had pre-assigned someone else.
       let tech = cur.staff_user_id;
-      if (status === 'confirmed' && tech == null) {
+      if (status === 'confirmed') {
         const id = Number(technicianId);
         if (!(await bookableStaff(storeId, cur.location_id)).some((u) => u.id === id)) result = { ok: false, reason: 'not_technician' };
         else {
           const s = new Date(cur.starts_at).getTime(); const e = new Date(cur.ends_at).getTime();
           const busy = await busyFor(storeId, businessClock(new Date(cur.starts_at)).day, tx);
-          if (busy.some((b) => b.staff_user_id === id && new Date(b.starts_at).getTime() < e && s < new Date(b.ends_at).getTime()))
+          if (busy.some((b) => b.id !== cur.id && b.staff_user_id === id && new Date(b.starts_at).getTime() < e && s < new Date(b.ends_at).getTime()))
             result = { ok: false, reason: 'busy' };
           else tech = id;
         }
@@ -353,7 +359,7 @@ async function askSummary(ctx, st) {
   await setState(ctx.storeId, ctx.userId, st);
   const staff = st.data.staff_id && !st.data.request ? (await bookableStaff(ctx.storeId, loc.id)).find((u) => u.id === st.data.staff_id) : null;
   const head = st.data.request ? 'ขอเวลา (ร้านจะยืนยัน)' : 'สรุปนัด';
-  const note = st.data.request || loc.mode === 'approval' ? `\nร้านจะยืนยันภายใน ${loc.approval_minutes} นาที` : '';
+  const note = `\nช่างจะยืนยันภายใน ${loc.approval_minutes} นาที`;
   const who = st.reg?.name ? `\nชื่อ: ${st.reg.name}${st.reg.phone ? ' · ' + st.reg.phone : ''}\n${PDPA_SHORT}` : '';
   return ctx.reply(quick(
     `${head}\n${dayLabel(st.data.date, today())} ${st.data.date} ${st.data.time}\n${svc.name} · ${loc.name} · ช่าง: ${staff ? staff.name : 'ใครก็ได้'}${note}${who}`,
@@ -570,14 +576,11 @@ export async function handleCustomerEvent(ctx, ev) {
         return askTime(ctx, { step: 'book', data: claimed.data }, quick('เวลานั้นเพิ่งมีคนจองไป เลือกเวลาใหม่ได้เลย'));
       }
       const extra = (await marketingConsent(mid)) ? [] : [consentOffer()];
-      if (r.approval) {
-        const sent = await notifyStaff(ctx, r.appt.location_id, requestMessage(r.appt), `appt:${r.appt.id}:request`);
-        return ctx.reply(quick(sent
-          ? `ส่งคำขอให้ร้านแล้ว ⏳ ร้านจะตอบภายใน ${r.minutes} นาที\n${apptLine(r.appt)}`
-          : `บันทึกคำขอแล้ว ร้านจะเห็นในระบบของร้าน (ถ้าด่วนโทรหาร้านได้)\n${apptLine(r.appt)}`, [...extra, ...MENU]));
-      }
-      if (r.notify) await notifyStaff(ctx, r.appt.location_id, { type: 'text', text: `📅 นัดใหม่ (ยืนยันแล้ว)\n${apptLine(r.appt)}\nลูกค้า ${r.appt.customer_name}` }, `appt:${r.appt.id}:booked`);
-      return ctx.reply(quick(`จองแล้ว ✅\n${apptLine(r.appt)}`, [...extra, ...MENU]));
+      // Every booking waits for a technician to confirm in the staff group (or iPad).
+      const sent = await notifyStaff(ctx, r.appt.location_id, requestMessage(r.appt), `appt:${r.appt.id}:request`);
+      return ctx.reply(quick(sent
+        ? `ส่งคำขอให้ร้านแล้ว ⏳ ช่างจะยืนยันภายใน ${r.minutes} นาที\n${apptLine(r.appt)}`
+        : `บันทึกคำขอแล้ว ร้านจะเห็นในระบบของร้าน (ถ้าด่วนโทรหาร้านได้)\n${apptLine(r.appt)}`, [...extra, ...MENU]));
     }
     case 'stop':
       await setState(ctx.storeId, ctx.userId, {});
@@ -737,7 +740,7 @@ router.get('/booking/settings', owner, async (req, res) => {
     baht_per_point: await bahtPerPoint(storeId),
     staff,
     locations: locs.map((l) => ({
-      location_id: l.id, name: l.name, mode: l.mode, approval_minutes: l.approval_minutes, notify_staff: l.notify_staff,
+      location_id: l.id, name: l.name, approval_minutes: l.approval_minutes,
       staff_ids: picks.filter((x) => x.location_id === l.id).map((x) => x.user_id), // [] = every active staff
     })),
   });
@@ -753,14 +756,12 @@ router.put('/booking/settings', owner, async (req, res) => {
   const rows = [];
   for (const l of Array.isArray(b.locations) ? b.locations : []) {
     const mins = l.approval_minutes === undefined ? 30 : Number(l.approval_minutes);
-    if (!['direct', 'approval'].includes(l.mode) || !Number.isInteger(mins) || mins < 5 || mins > 1440)
-      return res.status(400).json({ error: 'bad location mode' });
+    if (!Number.isInteger(mins) || mins < 5 || mins > 1440) return res.status(400).json({ error: 'bad approval_minutes' });
     const own = (await q('SELECT id FROM location WHERE id=$1 AND store_id=$2', [Number(l.location_id), storeId])).rows[0];
     if (!own) return res.status(404).json({ error: 'location not found' });
     const picks = l.staff_ids === undefined ? undefined : (Array.isArray(l.staff_ids) ? [...new Set(l.staff_ids.map(Number))] : null);
     if (picks === null || (picks && !picks.every((id) => staffIds.has(id)))) return res.status(400).json({ error: 'bad staff_ids' });
-    // Approval mode always notifies the staff group (Tony 2026-12-18).
-    rows.push({ id: own.id, mode: l.mode, mins, notify: l.mode === 'approval' || l.notify_staff === undefined || !!l.notify_staff, picks });
+    rows.push({ id: own.id, mins, picks });
   }
   const client = await d.pool.connect();
   const tx = (t, p) => client.query(t, p);
@@ -769,8 +770,8 @@ router.put('/booking/settings', owner, async (req, res) => {
     if (n !== null) await tx(`INSERT INTO store_crm (store_id, baht_per_point) VALUES ($1,$2)
              ON CONFLICT (store_id) DO UPDATE SET baht_per_point=$2, updated_at=now()`, [storeId, n]);
     for (const r of rows) {
-      await tx(`INSERT INTO location_booking (location_id, store_id, mode, approval_minutes, notify_staff) VALUES ($1,$2,$3,$4,$5)
-               ON CONFLICT (location_id) DO UPDATE SET mode=$3, approval_minutes=$4, notify_staff=$5`, [r.id, storeId, r.mode, r.mins, r.notify]);
+      await tx(`INSERT INTO location_booking (location_id, store_id, mode, approval_minutes, notify_staff) VALUES ($1,$2,'approval',$3,true)
+               ON CONFLICT (location_id) DO UPDATE SET mode='approval', approval_minutes=$3, notify_staff=true`, [r.id, storeId, r.mins]);
       if (r.picks) {
         await tx('DELETE FROM staff_location WHERE location_id=$1', [r.id]);
         if (r.picks.length) await tx('INSERT INTO staff_location (store_id, user_id, location_id) SELECT $1, u, $2 FROM unnest($3::int[]) u', [storeId, r.id, r.picks]);

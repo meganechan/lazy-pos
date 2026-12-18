@@ -120,19 +120,9 @@ export function CrmSettings({ flash }) {
         {s.locations.map((l) => (
           <div key={l.location_id} style={{ ...row, margin: '6px 0' }}>
             <span style={{ minWidth: 90, fontWeight: 600 }}>{l.name}</span>
-            <select aria-label={`โหมดจอง ${l.name}`} style={{ width: 'auto' }} value={l.mode} onChange={(e) => setLoc(l.location_id, { mode: e.target.value })}>
-              <option value="direct">จองตรงตามช่องเวลา</option>
-              <option value="approval">รอช่างอนุมัติในกลุ่ม</option>
-            </select>
-            {l.mode === 'approval' && <>
-              <input type="number" min="5" max="1440" aria-label={`หมดอายุ (นาที) ${l.name}`} style={{ width: 90 }} value={l.approval_minutes}
-                onChange={(e) => setLoc(l.location_id, { approval_minutes: Number(e.target.value) })} /> <span className="meta">นาที</span>
-            </>}
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, fontWeight: 500 }}>
-              <input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={l.mode === 'approval' || l.notify_staff}
-                disabled={l.mode === 'approval'} onChange={(e) => setLoc(l.location_id, { notify_staff: e.target.checked })} />
-              แจ้งกลุ่มช่างเมื่อจอง/ยกเลิก
-            </label>
+            <span className="meta">ช่างต้องยืนยันทุกการจอง ภายใน</span>
+            <input type="number" min="5" max="1440" aria-label={`เวลารอช่างยืนยัน (นาที) ${l.name}`} style={{ width: 90 }} value={l.approval_minutes}
+              onChange={(e) => setLoc(l.location_id, { approval_minutes: Number(e.target.value) })} /> <span className="meta">นาที (เลยแล้วแจ้งลูกค้าว่ายังไม่ยืนยัน)</span>
             <div style={{ ...row, width: '100%' }}>
               <span className="meta">ช่างที่รับจองสาขานี้ (ไม่เลือก = ทุกคน):</span>
               {s.staff.map((u) => (
@@ -144,7 +134,7 @@ export function CrmSettings({ flash }) {
             </div>
           </div>
         ))}
-        <div className="meta">แจ้งกลุ่มช่างนับโควต้าบอท owo (ใช้ร่วมทุกร้าน 300/เดือน) ตามจำนวนคนในกลุ่ม ต่อ 1 ข้อความ</div>
+        <div className="meta">ทุกการจอง/ยกเลิกแจ้งกลุ่มช่าง — นับโควต้าบอท owo (ใช้ร่วมทุกร้าน 300/เดือน) ตามจำนวนคนในกลุ่ม ต่อ 1 ข้อความ</div>
         <div style={{ ...row, ...sep }}>
           <label htmlFor="bpp" style={{ margin: 0 }}>ทุกกี่บาทได้ 1 แต้ม</label>
           <input id="bpp" type="number" min="1" style={{ width: 110 }} value={s.baht_per_point} onChange={(e) => setS({ ...s, baht_per_point: e.target.value })} />
