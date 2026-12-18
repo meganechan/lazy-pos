@@ -47,6 +47,10 @@ test('parse group commands', () => {
   assert.deepEqual(parseCommand('ผูกพนักงาน AB3K9XQZ'), { kind: 'bind_staff', code: 'AB3K9XQZ' });
   assert.equal(parseCommand('สวัสดี'), null);
   assert.equal(parseCommand('ผูกกลุ่ม LAZY01'), null); // a shop code is not a bind code
+  assert.deepEqual(parseCommand('ผูกพนักงาน 0427'), { kind: 'bind_staff', code: '0427' });
+  assert.deepEqual(parseCommand('ผูกกลุ่ม๑๒๓๔'), { kind: 'bind_group', code: '1234' }); // Thai digits, no space
+  assert.equal(parseCommand('ผูกพนักงาน 123'), null);
+  assert.equal(parseCommand('ผูกพนักงาน 12345'), null);
 });
 
 test('pick location: named, single open, ask when ambiguous', () => {
