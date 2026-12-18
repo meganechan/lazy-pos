@@ -199,7 +199,7 @@ try {
     assert.equal(own.status, 409); assert.equal(own.body.error, 'not_technician');
     assert.equal((await request(`/api/appointments/${a[0].id}/confirm`, { staff_user_id: staff[0].id })).status, 200);
     const told = pushesTo(user(1)).filter((c) => /คอนเฟิร์มนัดแล้ว/.test(c.body.messages[0].text));
-    assert.equal(told.length, 1); assert.match(told[0].body.messages[0].text, new RegExp(staff[0].name));
+    assert.equal(told.length, 1); assert.ok(told[0].body.messages[0].text.includes(staff[0].name));
     await register(user(2), 'บี');
   });
 
