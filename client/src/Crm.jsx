@@ -15,13 +15,17 @@ export function Appointments({ flash }) {
   const [date, setDate] = useState(bkkToday)
   const [list, setList] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [techs, setTechs] = useState({}) // location_id → bookable technicians
+  const [pickTech, setPickTech] = useState({}) // appointment id → chosen technician
   const load = () => api.appointments(date).then(setList).catch(() => setList([]))
+  useEffect(() => { api.appointmentTechnicians().then(setTechs).catch(() => {}) }, [])
   useEffect(() => { load(); const iv = setInterval(load, 30000); return () => clearInterval(iv) }, [date])
-  const act = (id, action) => {
+  const act = (id, action, body) => {
     setBusy(true)
-    api.appointmentAction(id, action)
+    api.appointmentAction(id, action, body)
       .then(() => flash(action === 'confirm' ? 'ยืนยันนัดแล้ว' : action === 'reject' ? 'ปฏิเสธนัดแล้ว' : 'ยกเลิกนัดแล้ว'))
-      .catch((e) => flash(e.body?.error === 'expired' ? 'หมดเวลาแล้ว' : e.body?.error === 'already_decided' ? 'มีคนตอบไปแล้ว' : e.message))
+      .catch((e) => flash({ expired: 'หมดเวลาแล้ว', already_decided: 'มีคนตอบไปแล้ว', busy: 'ช่างคนนี้มีคิวเวลานั้นแล้ว เลือกคนอื่น',
+        not_technician: 'เลือกช่างที่รับจองสาขานี้' }[e.body?.error] || e.message))
       .finally(() => { setBusy(false); load() })
   }
   return (
@@ -42,7 +46,15 @@ export function Appointments({ flash }) {
             </div>
           </div>
           {a.status === 'pending' && <>
-            <button className="btn" style={small} disabled={busy} onClick={() => act(a.id, 'confirm')}>ยืนยัน</button>
+            {!a.staff_user_id && (
+              <select aria-label={`ช่างที่รับ #${a.id}`} style={{ width: 'auto' }} value={pickTech[a.id] || ''}
+                onChange={(e) => setPickTech({ ...pickTech, [a.id]: e.target.value })}>
+                <option value="">เลือกช่างที่รับ</option>
+                {(techs[a.location_id] || []).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+              </select>
+            )}
+            <button className="btn" style={small} disabled={busy || (!a.staff_user_id && !pickTech[a.id])}
+              onClick={() => act(a.id, 'confirm', a.staff_user_id ? undefined : { staff_user_id: Number(pickTech[a.id]) })}>ยืนยัน</button>
             <button className="btn ghost" style={small} disabled={busy} onClick={() => act(a.id, 'reject')}>ปฏิเสธ</button>
           </>}
           {a.status === 'confirmed' && (

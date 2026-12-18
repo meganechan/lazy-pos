@@ -2850,7 +2850,8 @@ app.post('/line/webhook/:code', async (req, res) => {
   const client = cfg.token ? createLineClient({ accessToken: cfg.token }) : null;
   await runEvents(req.body?.events, (ev) => lineHooks.onCustomerEvent({
     storeId: store.id, q, audit, client, staffPush,
-    reply: async (msg) => { if (client && ev.replyToken) await client.reply(ev.replyToken, [textMsg(msg)]); },
+    // msg or [msg, ...] (≤5): a reply token works once, so send everything in one reply.
+    reply: async (msg) => { if (client && ev.replyToken) await client.reply(ev.replyToken, (Array.isArray(msg) ? msg : [msg]).map(textMsg)); },
   }, ev), '[line customer webhook]');
   res.json({ ok: true });
 });

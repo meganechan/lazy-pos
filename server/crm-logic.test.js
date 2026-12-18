@@ -91,7 +91,18 @@ test('time card: all times, grouped, rows of 4, under the 30 KB flex limit', () 
 
 test('service carousel ≤ 12 bubbles; request card says it is outside the schedule', () => {
   const svcs = Array.from({ length: 15 }, (_, i) => ({ id: i, name: 'S' + i, base_price: 350, duration_min: 30 }));
-  assert.equal(serviceCarousel(svcs).contents.contents.length, 12);
   const r = requestMessage({ id: 3, source: 'line_request', starts_at: '2026-12-18T08:00:00Z', expires_at: '2026-12-18T07:30:00Z', service_name: 'x', customer_name: 'a', location_name: 'b', staff_name: null });
   assert.match(r.template.text, /ลูกค้าขอเวลา/);
+});
+
+test('carousel pages over 12 services; card footer labels fit (≤20)', () => {
+  const svcs = Array.from({ length: 15 }, (_, i) => ({ id: i, name: 'S' + i, base_price: 350, duration_min: 30 }));
+  const p0 = serviceCarousel(svcs, 0).contents.contents;
+  assert.equal(p0.length, 12);
+  assert.match(JSON.stringify(p0.at(-1)), /a=svcpage&p=1/);
+  const p1 = serviceCarousel(svcs, 1).contents.contents;
+  assert.equal(p1.length, 4); // 11 + 4 = 15, no "more"
+  assert.doesNotMatch(JSON.stringify(p1), /svcpage/);
+  const c = timeCard({ title: 't', subtitle: 's', times: ['10:00'], footer: [['เลือกช่าง', 'a=pickstaff'], ['ถามร้าน (เวลาอื่น)', 'a=ask'], ['เปลี่ยนวัน', 'a=days']] });
+  assert.ok(c.contents.footer.contents.every((b) => b.action.label.length <= 20));
 });

@@ -154,11 +154,17 @@ async function book(storeId, memberId, s, source = 'line') {
 async function requestInsert(tx, storeId, memberId, loc, svc, s, source) {
   const startsAt = new Date(`${s.date}T${s.time}:00+07:00`);
   if (!inHorizon(s.date, today()) || !(startsAt.getTime() > Date.now())) { await tx('ROLLBACK'); return { ok: false, reason: 'gone' }; }
+  // Each request posts to the staff group (shared owo quota): at most
+  // MAX_ASKS_PER_DAY per customer in 24 h, counting cancelled ones, so
+  // cancel → ask again cannot loop.
+  const asks = (await tx(`SELECT count(*)::int n FROM appointment WHERE store_id=$1 AND member_id=$2 AND source='line_request' AND created_at > now() - interval '24 hours'`,
+    [storeId, memberId])).rows[0].n;
+  if (asks >= MAX_ASKS_PER_DAY) { await tx('ROLLBACK'); return { ok: false, reason: 'ask_limit' }; }
   const row = (await tx(
     `INSERT INTO appointment (store_id, location_id, member_id, service_id, staff_user_id, starts_at, ends_at, status, source, expires_at)
      VALUES ($1,$2,$3,$4,$5,$6,$6::timestamptz + make_interval(mins => $7::int),'pending','line_request', now() + make_interval(mins => $8::int))
      RETURNING id`,
-    [storeId, loc.id, memberId, svc.id, s.staff_id || null, startsAt, svc.duration_min, loc.approval_minutes])).rows[0];
+    [storeId, loc.id, memberId, svc.id, null, startsAt, svc.duration_min, loc.approval_minutes])).rows[0];
   await tx('COMMIT');
   await d.audit(null, storeId, 'appointment_create', 'appointment', row.id, { via: 'line_request', member_id: memberId, status: 'pending' });
   return { ok: true, appt: await apptView(storeId, row.id), approval: true, request: true, minutes: loc.approval_minutes, notify: true };
@@ -170,28 +176,46 @@ async function requestInsert(tx, storeId, memberId, loc, svc, s, source) {
 // Taken under the same per-store lock as book(), so a confirm right at
 // expires_at cannot interleave with a new booking of the freed slot.
 // locationId (staff group bound to a branch) limits which requests it may decide.
-export async function decideAppointment({ storeId, appointmentId, decision, staffUserId, locationId = null }) {
+// An unassigned "ask the shop" request is confirmed by a technician who takes
+// it: technicianId must be an active staff bookable at that branch and free
+// for the whole time (appointments + today's walk-in bills) — checked under the
+// same lock as book(). Busy / not a technician → refused, request stays pending
+// for someone else.
+export async function decideAppointment({ storeId, appointmentId, decision, staffUserId, technicianId = staffUserId, locationId = null }) {
   if (!['confirm', 'reject'].includes(decision)) return { ok: false, reason: 'bad_decision' };
   const status = decision === 'confirm' ? 'confirmed' : 'rejected';
   const client = await d.pool.connect();
   const tx = (t, p) => client.query(t, p);
-  let row;
+  let result;
   try {
     await tx('BEGIN');
     await tx("SELECT pg_advisory_xact_lock(hashtext('appointment'), $1)", [storeId]);
-    row = (await tx(
-      `UPDATE appointment SET status=$3, decided_by=$4, decided_at=now(),
-              staff_user_id = CASE WHEN $3='confirmed' THEN COALESCE(staff_user_id, $4) ELSE staff_user_id END
-        WHERE id=$1 AND store_id=$2 AND status='pending' AND expires_at > now()
-          AND ($5::int IS NULL OR location_id=$5) RETURNING id`,
-      [appointmentId, storeId, status, staffUserId || null, locationId])).rows[0];
-    await tx('COMMIT');
+    const cur = (await tx('SELECT * FROM appointment WHERE id=$1 AND store_id=$2 FOR UPDATE', [appointmentId, storeId])).rows[0];
+    if (!cur || (locationId != null && cur.location_id !== locationId)) result = { ok: false, reason: 'not_found' };
+    else if (cur.status !== 'pending' || !(new Date(cur.expires_at) > new Date()))
+      result = { ok: false, reason: cur.status === 'pending' || cur.status === 'expired' ? 'expired' : 'already_decided' };
+    else {
+      let tech = cur.staff_user_id;
+      if (status === 'confirmed' && tech == null) {
+        const id = Number(technicianId);
+        if (!(await bookableStaff(storeId, cur.location_id)).some((u) => u.id === id)) result = { ok: false, reason: 'not_technician' };
+        else {
+          const s = new Date(cur.starts_at).getTime(); const e = new Date(cur.ends_at).getTime();
+          const busy = await busyFor(storeId, businessClock(new Date(cur.starts_at)).day, tx);
+          if (busy.some((b) => b.staff_user_id === id && new Date(b.starts_at).getTime() < e && s < new Date(b.ends_at).getTime()))
+            result = { ok: false, reason: 'busy' };
+          else tech = id;
+        }
+      }
+      if (!result) {
+        await tx(`UPDATE appointment SET status=$3, decided_by=$4, decided_at=now(), staff_user_id=$5 WHERE id=$1 AND store_id=$2`,
+          [appointmentId, storeId, status, staffUserId || null, tech]);
+        result = { ok: true };
+      }
+    }
+    await tx(result.ok ? 'COMMIT' : 'ROLLBACK');
   } catch (e) { await tx('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
-  if (!row) {
-    const cur = await apptView(storeId, appointmentId);
-    if (!cur || (locationId != null && cur.location_id !== locationId)) return { ok: false, reason: 'not_found' };
-    return { ok: false, reason: cur.status === 'pending' || cur.status === 'expired' ? 'expired' : 'already_decided', appointment: cur };
-  }
+  if (!result.ok) return { ...result, appointment: result.reason === 'not_found' ? undefined : await apptView(storeId, appointmentId) };
   await d.audit(staffUserId || null, storeId, `appointment_${status}`, 'appointment', appointmentId, null);
   await notifyOutcome(storeId, appointmentId);
   return { ok: true, appointment: await apptView(storeId, appointmentId) };
@@ -244,6 +268,7 @@ async function setState(storeId, userId, state) {
 }
 
 const today = () => businessClock().day;
+const MAX_ASKS_PER_DAY = 3;
 const instantMs = (date, time) => new Date(`${date}T${time}:00+07:00`).getTime();
 
 // ---- booking chat: branch → service → day → time (card) → [name] → confirm ----
@@ -265,11 +290,11 @@ async function startBooking(ctx) {
   await setState(ctx.storeId, ctx.userId, { step: 'book', data: {} });
   return ctx.reply(quick('จองที่สาขาไหน?', locs.map((l) => pb(l.name, `a=loc&id=${l.id}`, l.name))));
 }
-async function askService(ctx, st) {
+async function askService(ctx, st, page = 0) {
   const svcs = await bookableServices(ctx.storeId);
   if (!svcs.length) return ctx.reply(quick('ร้านยังไม่มีบริการให้จองทาง LINE โทรหาร้านได้เลย', MENU));
   await setState(ctx.storeId, ctx.userId, st);
-  return ctx.reply(serviceCarousel(svcs));
+  return ctx.reply(serviceCarousel(svcs, page));
 }
 // Day buttons: the next days that still have a free time; closed/full days are
 // left out. No day at all → offer to ask the shop instead of "no slots".
@@ -291,7 +316,9 @@ async function askDate(ctx, st) {
     ...days.map((date) => pb(dayLabel(date, t), `a=date&d=${date}`, dayLabel(date, t))), datePicker(t), askShopBtn(),
   ]));
 }
-async function askTime(ctx, st) {
+// lead: an optional message sent first in the same reply (one reply token).
+async function askTime(ctx, st, lead = null) {
+  const out = (m) => ctx.reply(lead ? [lead, m] : m);
   const loc = await locOf(ctx.storeId, st.data.location_id);
   const svc = await svcOf(ctx.storeId, st.data.service_id);
   if (!loc || !svc || !validDate(st.data.date)) return restart(ctx);
@@ -300,13 +327,13 @@ async function askTime(ctx, st) {
   await setState(ctx.storeId, ctx.userId, st);
   const label = dayLabel(st.data.date, today());
   if (!slots.length)
-    return ctx.reply(quick(`${label} ระบบไม่มีเวลาว่างให้เลือก — ส่งคำขอให้ร้านช่วยดูได้ หรือเลือกวันอื่น`, [askShopBtn('ถามร้านวันนี้'.replace('วันนี้', label === 'วันนี้' ? 'วันนี้' : '')), pb('เลือกวันอื่น', 'a=days', 'เลือกวันอื่น')]));
+    return out(quick(`${label} ระบบไม่มีเวลาว่างให้เลือก — ส่งคำขอให้ร้านช่วยดูได้ หรือเลือกวันอื่น`, [askShopBtn('ถามร้าน (เวลาอื่น)'), pb('เลือกวันอื่น', 'a=days', 'เลือกวันอื่น')]));
   const staff = st.data.staff_id ? (await bookableStaff(ctx.storeId, loc.id)).find((u) => u.id === st.data.staff_id) : null;
-  return ctx.reply(timeCard({
+  return out(timeCard({
     title: `${label} · ${svc.name}`,
     subtitle: `${loc.name} · ช่าง: ${staff ? staff.name : 'ใครก็ได้'} · ${svc.duration_min} นาที`,
     times: slots.map((x) => x.time),
-    footer: [['เลือกช่าง', 'a=pickstaff'], ['ไม่เจอเวลาที่ต้องการ? ถามร้าน', 'a=ask'], ['เปลี่ยนวัน', 'a=days']],
+    footer: [['เลือกช่าง', 'a=pickstaff'], ['ถามร้าน (เวลาอื่น)', 'a=ask'], ['เปลี่ยนวัน', 'a=days']],
   }));
 }
 async function askName(ctx, st) {
@@ -316,7 +343,7 @@ async function askName(ctx, st) {
   try { lineName = cleanName((await ctx.client?.profile?.(ctx.userId))?.displayName); } catch {}
   st.reg.line_name = lineName;
   await setState(ctx.storeId, ctx.userId, st);
-  return ctx.reply(quick('ครั้งแรก ขอชื่อเรียกของคุณ (พิมพ์ตอบได้เลย)', lineName ? [pb(`ใช้ชื่อ ${lineName}`, 'a=lname', lineName)] : []));
+  return ctx.reply(quick(`ครั้งแรก ขอชื่อเรียกของคุณ (พิมพ์ตอบได้เลย)\n${PDPA_SHORT}`, lineName ? [pb(`ใช้ชื่อ ${lineName}`, 'a=lname', lineName)] : []));
 }
 async function askSummary(ctx, st) {
   const loc = await locOf(ctx.storeId, st.data.location_id);
@@ -324,7 +351,7 @@ async function askSummary(ctx, st) {
   if (!loc || !svc) return restart(ctx);
   st.step = 'summary';
   await setState(ctx.storeId, ctx.userId, st);
-  const staff = st.data.staff_id ? (await bookableStaff(ctx.storeId, loc.id)).find((u) => u.id === st.data.staff_id) : null;
+  const staff = st.data.staff_id && !st.data.request ? (await bookableStaff(ctx.storeId, loc.id)).find((u) => u.id === st.data.staff_id) : null;
   const head = st.data.request ? 'ขอเวลา (ร้านจะยืนยัน)' : 'สรุปนัด';
   const note = st.data.request || loc.mode === 'approval' ? `\nร้านจะยืนยันภายใน ${loc.approval_minutes} นาที` : '';
   const who = st.reg?.name ? `\nชื่อ: ${st.reg.name}${st.reg.phone ? ' · ' + st.reg.phone : ''}\n${PDPA_SHORT}` : '';
@@ -472,6 +499,7 @@ export async function handleCustomerEvent(ctx, ev) {
       return askDate(ctx, st);
     }
     case 'days': return st.data.service_id ? askDate(ctx, st) : restart(ctx);
+    case 'svcpage': return st.data.location_id ? askService(ctx, st, Math.max(0, pick('p') || 0)) : restart(ctx);
     case 'date': {
       if (!st.data.service_id) return restart(ctx);
       const date = ev.postback?.params?.date || p.get('d');
@@ -516,7 +544,8 @@ export async function handleCustomerEvent(ctx, ev) {
       if (!m || !st.data.service_id) return restart(ctx);
       if (!inHorizon(m[1], today()) || instantMs(m[1], m[2]) < Date.now() + LEAD_MIN * 60000)
         return ctx.reply(quick(`เลือกเวลาล่วงหน้าอย่างน้อย ${LEAD_MIN} นาที ภายใน ${ADVANCE_DAYS} วัน`, [askShopBtn('เลือกใหม่')]));
-      st.data.date = m[1]; st.data.time = m[2]; st.data.request = true;
+      // A request carries no technician: whoever confirms takes it (after a free check).
+      st.data.date = m[1]; st.data.time = m[2]; st.data.request = true; delete st.data.staff_id;
       return afterTime(ctx, cust, st);
     }
     case 'confirm': {
@@ -534,11 +563,11 @@ export async function handleCustomerEvent(ctx, ev) {
       const mid = memberId || (claimed.reg?.name ? await registerMember(ctx, claimed.reg) : null);
       if (!mid) return restart(ctx);
       const r = await book(ctx.storeId, mid, claimed.data);
+      if (r.reason === 'ask_limit') return ctx.reply(quick(`ส่งคำขอถึงร้านได้วันละ ${MAX_ASKS_PER_DAY} ครั้ง — โทรหาร้านได้เลย`, MENU));
       if (r.reason === 'limit') return ctx.reply(quick(`มีนัดที่ยังไม่ถึงครบ ${MAX_OPEN_PER_MEMBER} นัดแล้ว ยกเลิกนัดเดิมใน "นัดของฉัน" ก่อนจองเพิ่ม`, MENU));
       if (!r.ok) {
         if (claimed.data.request) return restart(ctx);
-        await ctx.reply(quick('เวลานั้นเพิ่งมีคนจองไป เลือกเวลาใหม่ได้เลย'));
-        return askTime(ctx, { step: 'book', data: claimed.data });
+        return askTime(ctx, { step: 'book', data: claimed.data }, quick('เวลานั้นเพิ่งมีคนจองไป เลือกเวลาใหม่ได้เลย'));
       }
       const extra = (await marketingConsent(mid)) ? [] : [consentOffer()];
       if (r.approval) {
@@ -599,7 +628,9 @@ export async function handleStaffGroupEvent(ctx, ev) {
   const r = await decideAppointment({ storeId: ctx.storeId, appointmentId: cmd.id, decision: cmd.decision, staffUserId: ctx.staffUser.id, locationId: ctx.locationId ?? null });
   const msg = r.ok
     ? `${cmd.decision === 'confirm' ? '✅ ยืนยัน' : '❌ ปฏิเสธ'} #${cmd.id} โดย ${ctx.staffUser.name} — แจ้งลูกค้าแล้ว`
-    : { not_found: `ไม่พบคำขอ #${cmd.id}`, expired: `#${cmd.id} หมดเวลาแล้ว ลูกค้าได้รับแจ้งว่ายังไม่ยืนยัน`, already_decided: `#${cmd.id} ตอบไปแล้ว (${STATUS_TH[r.appointment?.status] || ''})` }[r.reason] || 'ทำรายการไม่ได้';
+    : { not_found: `ไม่พบคำขอ #${cmd.id}`, expired: `#${cmd.id} หมดเวลาแล้ว ลูกค้าได้รับแจ้งว่ายังไม่ยืนยัน`, already_decided: `#${cmd.id} ตอบไปแล้ว (${STATUS_TH[r.appointment?.status] || ''})`,
+        busy: `${ctx.staffUser.name} มีคิวเวลานี้แล้ว — #${cmd.id} ยังรอช่างคนอื่นกดยืนยัน`,
+        not_technician: `${ctx.staffUser.name} ไม่ได้เป็นช่างที่รับจองสาขานี้ — #${cmd.id} ยังรอช่างคนอื่น` }[r.reason] || 'ทำรายการไม่ได้';
   await ctx.reply({ type: 'text', text: msg });
   return true;
 }
@@ -665,11 +696,20 @@ router.get('/appointments', async (req, res) => {
 
 for (const decision of ['confirm', 'reject']) {
   router.post(`/appointments/:id/${decision}`, async (req, res) => {
-    const r = await decideAppointment({ storeId: req.user.storeId, appointmentId: Number(req.params.id), decision, staffUserId: req.user.id });
+    // An unassigned request needs the technician who takes it (iPad: picked in
+    // the list, default the logged-in user).
+    const r = await decideAppointment({ storeId: req.user.storeId, appointmentId: Number(req.params.id), decision, staffUserId: req.user.id,
+      technicianId: req.body?.staff_user_id ?? req.user.id });
     if (!r.ok) return res.status(r.reason === 'not_found' ? 404 : 409).json({ error: r.reason });
     res.json(r.appointment);
   });
 }
+
+// Technicians the iPad can assign to an unassigned request, per branch.
+router.get('/appointments/technicians', async (req, res) => {
+  const locs = await bookableLocations(req.user.storeId);
+  res.json(Object.fromEntries(await Promise.all(locs.map(async (l) => [l.id, await bookableStaff(req.user.storeId, l.id)]))));
+});
 
 router.post('/appointments/:id/cancel', async (req, res) => {
   const row = (await q(

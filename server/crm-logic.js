@@ -105,12 +105,19 @@ export function dayLabel(date, today) {
   return new Intl.DateTimeFormat('th-TH', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(`${date}T00:00:00Z`));
 }
 
-// Flex carousel of services (LINE: ≤12 bubbles). ponytail: first 12; add a
-// "more" bubble when a shop has more bookable services.
-export function serviceCarousel(services) {
+// Flex carousel of services (LINE: ≤12 bubbles): over 12 → 11 per page plus a
+// "ดูบริการเพิ่ม" bubble to the next page.
+export function serviceCarousel(services, page = 0) {
+  const per = services.length > 12 ? 11 : 12;
+  const list = services.slice(page * per, page * per + per);
+  const more = services.length > (page + 1) * per;
+  const moreBubble = { type: 'bubble', size: 'micro',
+    body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: `อีก ${services.length - (page + 1) * per} บริการ`, size: 'sm', wrap: true }] },
+    footer: { type: 'box', layout: 'vertical', contents: [
+      { type: 'button', style: 'secondary', height: 'sm', action: { type: 'postback', label: 'ดูบริการเพิ่ม', data: `a=svcpage&p=${page + 1}`, displayText: 'ดูบริการเพิ่ม' } }] } };
   return {
     type: 'flex', altText: 'เลือกบริการ',
-    contents: { type: 'carousel', contents: services.slice(0, 12).map((s) => ({
+    contents: { type: 'carousel', contents: [...list.map((s) => ({
       type: 'bubble', size: 'micro',
       body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
         { type: 'text', text: s.name, weight: 'bold', wrap: true, size: 'sm' },
@@ -119,7 +126,7 @@ export function serviceCarousel(services) {
       footer: { type: 'box', layout: 'vertical', contents: [
         { type: 'button', style: 'primary', height: 'sm', action: { type: 'postback', label: 'เลือก', data: `a=svc&id=${s.id}`, displayText: s.name } },
       ] },
-    })) },
+    })), ...(more ? [moreBubble] : [])] },
   };
 }
 
